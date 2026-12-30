@@ -1,19 +1,22 @@
 'use client'
 import { useState } from 'react'
 import { CandleChart } from './CandleChart'
+import { OtcResearchSummary } from './OtcResearchSummary'
+import type { OtcResearch } from '@/lib/otc-research'
 import type { OtcSnapshot } from '@/lib/otcfeed'
 
 export function OTCFeedPanel(){
   const [data,setData]=useState<OtcSnapshot|null>(null)
+  const [research,setResearch]=useState<OtcResearch|null>(null)
   const [busy,setBusy]=useState(false)
   const [err,setErr]=useState('')
   async function refresh(){
-    setBusy(true);setErr('');setData(null)
+    setBusy(true);setErr('');setData(null);setResearch(null)
     try{
       const r=await fetch('/api/otcfeed',{method:'POST',cache:'no-store'})
       const j=await r.json()
       if(!r.ok||!j.ok)throw Error(j.error||'OTCFeed unavailable')
-      setData(j.data)
+      setData(j.data);setResearch(j.research??null)
     }catch(e){setErr(e instanceof Error?e.message:'OTCFeed unavailable')}finally{setBusy(false)}
   }
   return <section aria-label="Pocket Option OTC read-only snapshot" className="rounded-xl border border-sky-900 bg-zinc-950/90 p-3">
@@ -32,6 +35,7 @@ export function OTCFeedPanel(){
         <div>Historical confluence {data.score==null?'—':data.score.toFixed(1)} / 100 · not a win probability</div>
         <div className="font-semibold text-amber-300">WAIT · {data.reason}</div>
       </div>
+      <OtcResearchSummary research={research}/>
       <CandleChart asset="EURUSD_otc" timeframe={1} snapshot={{candles:data.closed,forming:data.forming}}/>
     </>}
   </section>
