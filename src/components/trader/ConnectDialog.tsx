@@ -11,7 +11,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Badge } from '@/components/ui/badge'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { useTrader } from './store'
-import { Plug, Play, Info, Globe, Wallet, KeyRound, Sparkles, MessageSquareText } from 'lucide-react'
+import { Plug, Play, Info, Globe, Wallet, KeyRound, Sparkles, MessageSquareText, Image as ImageIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 const REGIONS = [
@@ -21,7 +21,7 @@ const REGIONS = [
   { id: 'api-msl', label: 'Asia (api-msl)' },
 ]
 
-type Platform = 'deriv' | 'pocket' | 'sim'
+type Platform = 'deriv' | 'pocket' | 'sim' | 'screenshot'
 
 export function ConnectDialog({ children }: { children: React.ReactNode }) {
   const { connectLive, connectDeriv, startSim, mode, deriv } = useTrader()
@@ -48,6 +48,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
     { id: 'deriv', label: 'Deriv · Live Market', icon: Globe, badge: 'FREE · NO KEY', accent: 'emerald' },
     { id: 'pocket', label: 'Pocket Option', icon: Wallet, badge: 'SSID', accent: 'amber' },
     { id: 'sim', label: 'Simulation', icon: Play, accent: 'zinc' },
+    { id: 'screenshot', label: 'Зургаар анализ хийх', icon: ImageIcon, badge: 'OFFLINE', accent: 'emerald' },
   ]
 
   return (
@@ -60,12 +61,12 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
             Connect a Trading Platform
           </DialogTitle>
           <DialogDescription className="text-zinc-400">
-            Choose a data source and account. You can switch platforms any time.
+            Choose a data source, or analyze a chart screenshot without connecting an account.
           </DialogDescription>
         </DialogHeader>
 
         {/* Platform selector */}
-        <div className="grid grid-cols-3 gap-2" role="tablist" aria-label="Platform">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-4" role="tablist" aria-label="Platform">
           {platforms.map((p) => {
             const Icon = p.icon
             const active = platform === p.id
@@ -243,6 +244,19 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
               </Button>
             </div>
             {mode === 'live' && <Badge className="w-fit bg-emerald-950/40 text-emerald-300 border border-emerald-800/60">Pocket Option connected</Badge>}
+          </div>
+        )}
+
+        {platform === 'screenshot' && (
+          <div className="space-y-4">
+            <div className="rounded-lg border border-emerald-900/50 bg-emerald-950/20 p-3 text-xs text-emerald-200/90">
+              <p>Зөвхөн графикийн зураг оруулна. Simulation, Pocket Option, Deriv холболт шаардлагагүй. Лаа, индикатор, 10,000 Monte Carlo тооцооллыг утасны браузерт хийнэ. Автомат арилжаа эхлүүлэхгүй.</p>
+            </div>
+            {/* Deliberate hard navigation: do not initialize or carry the trading
+                page's client socket/store into the standalone analysis route. */}
+            <Button asChild className="w-full bg-emerald-600 font-bold text-white hover:bg-emerald-500">
+              <a href="/screenshot"><ImageIcon className="mr-2 h-4 w-4" />Зураг оруулах</a>
+            </Button>
           </div>
         )}
 
