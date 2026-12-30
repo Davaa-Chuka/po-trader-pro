@@ -9,6 +9,8 @@ import {
   ema, rsi, macd, bollinger, stochastic, atr, adx, fractals, detectPattern, rsiDivergence,
 } from './indicators'
 
+export type GeometryCandle = Pick<Candle, 'open' | 'high' | 'low' | 'close'>
+
 export interface EngineOptions {
   minConfidence: number
   expirySeconds: number
@@ -52,8 +54,22 @@ export function previewScore(closed:Candle[], partial:Candle, opts:EngineOptions
   return evaluate(closed,'',0,opts,partial).preview
 }
 
-function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptions, partial?:Candle):
-  AnalysisResult & {preview?:{direction:'call'|'put',confidence:number}} {
+/**
+ * The same confluence implementation for screenshot geometry. No invented
+ * market prices, timestamps, asset or news context; never emits a Signal.
+ * Missing absolute-price/timeframe features are exposed, not filled in.
+ */
+export function analyzeGeometry(closed: GeometryCandle[]) {
+  const result = evaluate(closed, '', 0, {minConfidence:65,expirySeconds:60,useNewsFilter:false,useHtf:false}, undefined, true)
+  return {
+    ...result, signal:null as null, actionable:false as const,
+    missing:['verified-price','verified-time','M5','M15','relative-bandwidth-squeeze','news',
+      ...(closed.length<50?['EMA50']:[]), ...(closed.length<60?['60-closed-bar-market-gate']:[])],
+  }
+}
+
+function evaluate(closed:Candle[] | GeometryCandle[], asset:string, payout:number, opts:EngineOptions, partial?:Candle, geometry=false):
+  AnalysisResult & {preview?:{direction:'call'|'put',confidence:number};geometryReady?:boolean;geometryBlocked?:boolean} {
   const candles = partial ? [...closed,partial] : closed
   const n = candles.length
   const emptySnap = {
@@ -62,8 +78,12 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
     bbLower: NaN, bbPctB: NaN, bbBandwidth: NaN, atr: NaN, atrAvg: NaN, adx: NaN,
     pattern: 'n/a',
   }
-  if (n < 60 || !validSeries(closed, opts.asOfMs) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
-    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: ['Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap }
+  const validGeometry = (bars:GeometryCandle[]) => Array.isArray(bars) &&
+    bars.findIndex(c => !c) === -1 && bars.every(c=>!!c &&
+      [c.open,c.high,c.low,c.close].every(Number.isFinite) &&
+      c.high>=Math.max(c.open,c.close) && c.low<=Math.min(c.open,c.close))
+  if (n < (geometry?35:60) || !(geometry?validGeometry(closed):validSeries(closed as Candle[], opts.asOfMs)) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
+    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: [geometry?'Need 35 observed non-flat closed geometry bars for research':'Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap, ...(geometry?{geometryReady:false,geometryBlocked:true}:{}) }
   }
 
   const closes = candles.map(c => c.close)
@@ -89,7 +109,7 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
     macdHist: md.histogram[i], macdLine: md.macdLine[i], macdSignal: md.signalLine[i],
     bbUpper: bb.upper[i], bbMid: bb.mid[i], bbLower: bb.lower[i],
     bbPctB: (price - bb.lower[i]) / ((bb.upper[i] - bb.lower[i]) || 1e-9),
-    bbBandwidth: bb.bandwidth[i],
+    bbBandwidth: geometry ? NaN : bb.bandwidth[i],
     atr: at[i],
     atrAvg: avg(at.slice(Math.max(0, i - 50), i + 1).filter(v => !isNaN(v))),
     adx: ad.adx[i],
@@ -99,7 +119,8 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
   // ── Volatility filter: dead market ──
   const reasons: string[] = []
   let blocked = false // v9: hard blocks (dead market, squeeze) — no signal regardless of score
-  if (!Object.values(snap).every(v=>typeof v !== "number" || Number.isFinite(v)) || snap.atr <= 0 || snap.bbUpper <= snap.bbLower || snap.atr < snap.atrAvg * 0.35) {
+  if (!Object.entries(snap).every(([key,v])=>typeof v !== "number" || Number.isFinite(v) ||
+      (geometry&&(key==='bbBandwidth'||(key==='ema50'&&n<50)))) || snap.atr <= 0 || snap.bbUpper <= snap.bbLower || snap.atr < snap.atrAvg * 0.35) {
     reasons.push('Volatility too low (dead market)')
     blocked = true
   }
@@ -109,7 +130,7 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
   // 100 candles) breakouts are directionally unreliable — the first expansion
   // candle frequently fakes both ways. Wait for bandwidth to leave the squeeze
   // before committing a 60s position.
-  {
+  if (!geometry) {
     const bwWin = bb.bandwidth.slice(-100).filter(v => !isNaN(v))
     if (bwWin.length >= 50) {
       const sorted = [...bwWin].sort((a, b) => a - b)
@@ -133,7 +154,7 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
   // A 1-min signal that agrees with the 5-min trend has materially higher
   // expectancy; an M1 signal fighting a strong M5 trend is faded.
   let mtfScore = 0
-  const m5 = aggregateCandles(closed, 5)
+  const m5 = geometry ? [] : aggregateCandles(closed as Candle[], 5)
   const m5n = m5.length
   if (m5n >= 50) {
     const m5closes = m5.map(c => c.close)
@@ -173,7 +194,7 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
   // fast reversals), but it vetoes strong counter-macro M1 setups.
   let htfScore = 0
   const useHtf = opts.useHtf !== false
-  const m15 = aggregateCandles(closed, 15)
+  const m15 = geometry ? [] : aggregateCandles(closed as Candle[], 15)
   const m15n = m15.length
   if (useHtf && m15n >= 26) {
     const m15closes = m15.map(c => c.close)
@@ -424,8 +445,13 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
 
   // Confluence only. No inferred payout edge.
 
+  if (geometry) {
+    const geometryReady = Object.values(components).every(Number.isFinite) && Number.isFinite(scorePct) && !blocked
+    return {signal:null,score:scorePct,regime,components,reasons:buildReasons(reasons,components,pat.name,regime),indicatorSnapshot:snap,
+      geometryReady,geometryBlocked:blocked||!geometryReady}
+  }
   let signal: Signal | null = null
-  const nextBoundary = (candles[i].time + 60) * 1000
+  const nextBoundary = ((candles[i] as Candle).time + 60) * 1000
   const now = opts.asOfMs ?? Date.now()
   if (now < nextBoundary + Math.min(60, opts.expirySeconds)*1000 &&
       Number.isFinite(score) && score !== 0 && confidence >= opts.minConfidence && !blocked && [30,60,120,300].includes(opts.expirySeconds)) {

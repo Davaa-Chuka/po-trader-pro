@@ -47,18 +47,23 @@ function wilson(k:number,n:number):[number,number] {
 }
 
 function sample(bars:readonly Candle[],seed:number,lag:1|2=1) {
-  const sign=(c:Candle)=>Math.sign(c.close-c.open)
-  const current=sign(bars[bars.length-1])
+  return sampleBodySigns(bars.map(c=>Math.sign(c.close-c.open)),seed,lag)
+}
+/** One common resampler. Screenshot evidence can be displayed on short
+ * histories, but never qualifies a directional vote below the same N=30. */
+export function sampleBodySigns(signs:readonly number[],seed:number,lag:1|2=1,allowSmall=false) {
+  const current=signs.at(-1)
+  if(current===undefined||signs.some(s=>s!==-1&&s!==0&&s!==1))return null
   const history:Counts={up:0,down:0,tie:0}
-  for(let i=lag;i<bars.length;i++){
-    if(sign(bars[i-lag])!==current)continue
-    const outcome=sign(bars[i])
+  for(let i=lag;i<signs.length;i++){
+    if(signs[i-lag]!==current)continue
+    const outcome=signs[i]
     if(outcome>0)history.up++
     else if(outcome<0)history.down++
     else history.tie++
   }
   const n=history.up+history.down
-  if(n<30)return null
+  if((!allowSmall&&n<30)||n+history.tie===0)return null
   const draws:Counts={up:0,down:0,tie:0}
   let x=seed
   // Inverse empirical CDF of the three outcomes. No synthetic price path.
@@ -72,12 +77,12 @@ function sample(bars:readonly Candle[],seed:number,lag:1|2=1) {
     else draws.tie++
   }
   const moved=draws.up+draws.down
-  if(!moved)return null
-  const empirical=history.up/n
-  const interval=wilson(history.up,n)
-  const evidence:Side|'uncertain'=interval[0]>.5?'call':interval[1]<.5?'put':'uncertain'
-  return {paths,seed,history,draws,upGivenMove:draws.up/moved,empiricalUpGivenMove:empirical,
-    monteCarloSE:Math.sqrt(empirical*(1-empirical)/moved),historicalWilson:interval,evidence} as const
+  if(!moved&&!allowSmall)return null
+  const empirical=n?history.up/n:.5
+  const interval:[number,number]=n?wilson(history.up,n):[0,1]
+  const evidence:Side|'uncertain'=n>=30&&interval[0]>.5?'call':n>=30&&interval[1]<.5?'put':'uncertain'
+  return {paths,seed,history,draws,upGivenMove:moved?draws.up/moved:.5,empiricalUpGivenMove:empirical,
+    monteCarloSE:Math.sqrt(empirical*(1-empirical)/Math.max(1,moved)),historicalWilson:interval,evidence} as const
 }
 
 /** Historical replay clock only. Input must be the verified closed prefix from one source. */

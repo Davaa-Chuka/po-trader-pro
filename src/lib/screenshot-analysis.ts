@@ -1,9 +1,10 @@
-import { ema, rsi, stochastic, macd, bollinger, atr, adx, detectPattern, fractals, rsiDivergence } from '../../mini-services/po-trader/src/indicators'
+import { analyzeGeometry } from '../../mini-services/po-trader/src/signal-engine'
+import { sampleBodySigns } from '../../mini-services/po-trader/src/monte-carlo'
 
 // Offline screenshot research. Coordinates are pixel geometry, not exchange quotes.
 export type PixelCandle = {x:number; left:number; right:number; top:number; bottom:number; bodyTop:number; bodyBottom:number; direction:'up'|'down'}
 export type ScreenshotMonteCarlo = {paths:10000; history:{up:number;down:number;tie:number}; draws:{up:number;down:number;tie:number}; empiricalBias:number; weight:number; evidence:'CALL'|'PUT'|'UNCERTAIN'; interval:[number,number]|null}
-export type ScreenshotAnalysis = {monteCarlo:ScreenshotMonteCarlo|null; indicatorScore:number|null; pattern:string|null;candles:PixelCandle[]; closedCount:number; decision:'CALL'|'PUT'|'WAIT'; reason:string; score:number|null; indicators:Record<string,number>; votes:Record<string,number>; source:'screenshot'; actionable:false; probability:null}
+export type ScreenshotAnalysis = {coreDirection:'CALL'|'PUT'|'WAIT'; missing:string[]; consensus:'agree'|'disagree'|'inconclusive';monteCarlo:ScreenshotMonteCarlo|null; indicatorScore:number|null; pattern:string|null;candles:PixelCandle[]; closedCount:number; decision:'CALL'|'PUT'|'WAIT'; reason:string; score:number|null; indicators:Record<string,number>; votes:Record<string,number>; source:'screenshot'; actionable:false; probability:null}
 type Raster = {width:number;height:number;data:Uint8ClampedArray}
 function color(r:number,g:number,b:number):number {
   if(g>=110 && g>r*1.42 && g>b*1.40 && g-r>=35) return 1
@@ -114,79 +115,42 @@ export function detectScreenshotCandles({width:w,height:h,data}:Raster):PixelCan
   if(eligible.some(c=>((c.x<lo&&lo-c.x<pitch*3)||(c.x>hi&&c.x-hi<pitch*3))&&Math.abs((c.right-c.left+1)-typicalWidth)<=Math.max(2,typicalWidth*.4)))return []
   return best
 }
-const clip=(v:number)=>Math.max(-1,Math.min(1,v))
-// Same lag-two historical sign resampling principle as the numeric market
-// Monte Carlo, but no quote fabrication, timestamp fabrication or trading route.
-// Last visible bar is forming, so the desired next/new bar is two positions
-// after the final closed bar. Tiny pixel bodies are uncertain/ties.
+// Same core Monte Carlo resampler; image-only input is a candle-body sign
+// sequence without market prices or timestamp fabrication.
 export function screenshotMonteCarlo(closed:PixelCandle[]):ScreenshotMonteCarlo|null {
   const signs=closed.map(c=>c.bodyBottom-c.bodyTop<=1?0:c.direction==='up'?1:-1)
-  const lag=2,current=signs.at(-1)
-  if(current===undefined)return null
-  const history={up:0,down:0,tie:0}
-  for(let i=lag;i<signs.length;i++)if(signs[i-lag]===current){
-    if(signs[i]>0)history.up++;else if(signs[i]<0)history.down++;else history.tie++
-  }
-  const n=history.up+history.down,total=n+history.tie
-  if(!total)return null
-  const draws={up:0,down:0,tie:0}
   let seed=2166136261
   for(const s of signs)seed=Math.imul(seed^(s+2),16777619)
-  let x=seed||1
-  for(let i=0;i<10000;i++){
-    x^=x<<13;x^=x>>>17;x^=x<<5
-    const rank=(x>>>0)/4294967296*total
-    if(rank<history.up)draws.up++;else if(rank<n)draws.down++;else draws.tie++
-  }
-  const p=n?history.up/n:.5,z=1.96,d=n?1+z*z/n:1
-  const center=n?(p+z*z/(2*n))/d:.5,half=n?z*Math.sqrt((p*(1-p)+z*z/(4*n))/n)/d:.5
-  const interval:[number,number]|null=n?[Math.max(0,center-half),Math.min(1,center+half)]:null
-  const evidence=n>=30&&interval&&interval[0]>.5?'CALL':n>=30&&interval&&interval[1]<.5?'PUT':'UNCERTAIN'
-  // Descriptive simulations still execute with limited history; don't mistake
-  // 10k dependent resamples for 10k independent observations. Only use a
-  // directional Monte Carlo vote when the original evidence clears its gate.
-  const weight=evidence==='UNCERTAIN'?0:Math.min(.25,n/(n+60)*.25)
-  return {paths:10000,history,draws,empiricalBias:n?(history.up-history.down)/total:0,weight,evidence,interval}
+  const sample=sampleBodySigns(signs,seed||1,2,true)
+  if(!sample)return null
+  const {history,draws,historicalWilson}=sample
+  const n=history.up+history.down,total=n+history.tie
+  const evidence=sample.evidence==='call'?'CALL':sample.evidence==='put'?'PUT':'UNCERTAIN'
+  return {paths:10000,history,draws,empiricalBias:(history.up-history.down)/total,
+    weight:0,evidence,interval:n?historicalWilson:null}
 }
 export function analyzeScreenshot(raster:Raster):ScreenshotAnalysis {
   const candles=detectScreenshotCandles(raster)
-  // Rightmost candle may still be forming; don't count it as a closed bar.
   const closed=candles.slice(0,-1)
   const base={candles,closedCount:closed.length,source:'screenshot' as const,actionable:false as const,probability:null}
   const monteCarlo=screenshotMonteCarlo(closed)
-  const wait=(reason:string):ScreenshotAnalysis=>({...base,monteCarlo,indicatorScore:null,pattern:null,decision:'WAIT',reason,score:null,indicators:{},votes:{}})
+  // Exact shared core computation on pixel coordinates. No separate weights,
+  // no fabricated timestamp, quote, M5/M15, news, or broker signal.
+  const bars=closed.map(b=>({open:-(b.direction==='up'?b.bodyBottom:b.bodyTop),close:-(b.direction==='up'?b.bodyTop:b.bodyBottom),high:-b.top,low:-b.bottom}))
+  const core=analyzeGeometry(bars)
+  const wait=(reason:string):ScreenshotAnalysis=>({...base,monteCarlo,indicatorScore:null,pattern:null,decision:'WAIT',reason,score:null,indicators:{},votes:{},coreDirection:'WAIT',missing:core.missing,consensus:'inconclusive'})
   if(closed.length<35)return wait('35-аас цөөн дараалсан хаагдсан лаа танигдсан. Графикаа холдуулж, тодруулж дахин оруулна уу.')
-  // Positive y points down. Negating y gives an affine-invariant price geometry.
-  // Only affine-invariant indicators are used: no price/percent returns or actual M1 timestamps.
-  const c=closed.map(b=>({open:-(b.direction==='up'?b.bodyBottom:b.bodyTop),close:-(b.direction==='up'?b.bodyTop:b.bodyBottom),high:-b.top,low:-b.bottom}))
-  const closes=c.map(b=>b.close), highs=c.map(b=>b.high), lows=c.map(b=>b.low)
-  const e9=ema(closes,9),e21=ema(closes,21),r=rsi(closes,14),s=stochastic(highs,lows,closes),m=macd(closes),bb=bollinger(closes),a=atr(highs,lows,closes),d=adx(highs,lows,closes)
-  const i=closes.length-1,range=a[i],band=bb.upper[i]-bb.lower[i]
-  const indicators={RSI:r[i],StochK:s.k[i],StochD:s.d[i],ADX:d.adx[i],MACD_px:m.histogram[i],ATR_px:range,BB_position:(closes[i]-bb.lower[i])/band}
-  if(!Object.values(indicators).every(Number.isFinite)||range<1||band<=0)return wait('Дүрсний нарийвчлал эсвэл лааны хөдөлгөөн хангалтгүй.')
-  const trend=d.adx[i]>=23
-  const last=c[i],prev=c[i-1]
-  const pattern=detectPattern(last.open,last.high,last.low,last.close,prev.open,prev.high,prev.low,prev.close)
-  const {support,resistance}=fractals(highs,lows)
-  const nearSupport=support.filter(p=>Math.abs(p.price-last.close)<range*.5).length
-  const nearResistance=resistance.filter(p=>Math.abs(p.price-last.close)<range*.5).length
-  const votes={
-    EMA:clip((e9[i]-e21[i])/range),
-    RSI:trend?clip((r[i]-50)/25):clip((50-r[i])/25),
-    Stochastic:clip((s.k[i]-s.d[i])/20),
-    MACD:clip(m.histogram[i]/range),
-    Bollinger:trend?clip((indicators.BB_position-.5)*2):clip((.5-indicators.BB_position)*2),
-    DI:clip((d.plusDI[i]-d.minusDI[i])/35),
-    Pattern:pattern.score,
-    SupportResistance:nearSupport>nearResistance?.6:nearResistance>nearSupport?-.6:0,
-    Momentum:c.slice(-3).reduce((sum,b)=>sum+Math.sign(b.close-b.open),0)/3,
-    RSIDivergence:rsiDivergence(closes,r),
-  }
-  if(!Object.values(votes).every(Number.isFinite))return wait('Тооцооллын мэдээлэл хангалтгүй.')
-  const weights=trend?[.22,.10,.07,.15,.07,.10,.08,.06,.10,.05]:[.06,.19,.14,.10,.16,.05,.10,.10,.05,.05]
-  const initial=Object.values(votes).reduce((sum,v,j)=>sum+v*weights[j],0)
-  const mcWeight=monteCarlo?.weight??0
-  const score=initial*(1-mcWeight)+(monteCarlo?.empiricalBias??0)*mcWeight
-  const decision=score>=.33?'CALL':score<=-.33?'PUT':'WAIT'
-  return {...base,monteCarlo,indicatorScore:Math.round(initial*100),pattern:pattern.name,score:Math.round(score*100),indicators,votes,decision,reason:decision==='WAIT'?'Индикаторын чиглэл нэгдээгүй.':'Зургийн хаагдсан лааны тооцоолсон судалгааны чиглэл. Бодит ханш, цаг, амжилтын магадлал баталгаажаагүй.'}
+  const snap=core.indicatorSnapshot
+  const indicators={RSI:snap.rsi,StochK:snap.stochK,StochD:snap.stochD,ADX:snap.adx,MACD_px:snap.macdHist,ATR_px:snap.atr,BB_position:snap.bbPctB}
+  if(!Object.values(indicators).every(Number.isFinite)||snap.atr<1||snap.bbUpper<=snap.bbLower)return wait('Дүрсний нарийвчлал эсвэл лааны хөдөлгөөн хангалтгүй.')
+  // The core one-step direction is context for the lag-two simulation.
+  // A directional research outcome needs the original core gate, enough
+  // history and supporting Monte Carlo evidence. Never create a live Signal.
+  const qualified=core.geometryReady && closed.length>=60 && Math.min(95,Math.round(Math.abs(core.score)*1.18))>=65
+  const coreDirection=qualified?(core.score>0?'CALL':'PUT'):'WAIT'
+  const mc=monteCarlo?.evidence
+  const consensus=coreDirection==='WAIT'||!mc||mc==='UNCERTAIN'?'inconclusive':coreDirection===mc?'agree':'disagree'
+  const decision=consensus==='agree'?coreDirection:'WAIT'
+  const reason=closed.length<60?'Үндсэн алгоритмын тооцоо хийгдсэн. 60-аас цөөн хаагдсан лаатай тул чиглэл баталгаажаагүй.':core.geometryBlocked?'Үндсэн алгоритмын чанарын хамгаалалт ажиллав.':coreDirection==='WAIT'?'Үндсэн алгоритмын нэгдсэн үнэлгээ хангалтгүй.':consensus==='disagree'?'Үндсэн алгоритм ба Monte Carlo-ийн дүгнэлт зөрөв.':consensus==='inconclusive'?'Monte Carlo-ийн бодит түүхэн жишээ хангалтгүй.':'Үндсэн алгоритмын чиглэл ба дараагийн лааны Monte Carlo дүгнэлт нийцэв. Судалгааны үр дүн.'
+  return {...base,monteCarlo,indicatorScore:Math.round(core.score),pattern:snap.pattern,score:Math.round(core.score),indicators,votes:{...core.components},decision,reason,coreDirection,missing:core.missing,consensus}
 }
