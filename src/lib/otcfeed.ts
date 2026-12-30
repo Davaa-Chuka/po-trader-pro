@@ -3,13 +3,13 @@
 import { analyze } from '../../mini-services/po-trader/src/signal-engine'
 import type { Candle } from '../../mini-services/po-trader/src/types'
 
-const SYMBOL = 'po.EURUSD_otc'
-const URL = 'https://otcfeed.com/v1/candles?symbol=po.EURUSD_otc&tf=1m&limit=1000'
+import { DEFAULT_OTC_SYMBOL, OTC_TRIAL_PAIRS, isOtcTrialSymbol, type OtcTrialSymbol } from '../../mini-services/po-trader/src/otc-symbols'
+const URL='https://otcfeed.com/v1/candles'
 const DAY = 86400000
 const MINUTE = 60000
 type FeedBar = Candle & { complete: boolean }
 export type OtcSnapshot = {
-  source: 'OTCFeed'; symbol: typeof SYMBOL; tier: 'free'; fetchedAt: number
+  source: 'OTCFeed'; symbol: OtcTrialSymbol; tier: 'free'; fetchedAt: number
   total: number; closedCount: number; contiguous: number; gapCount: number
   closed: Candle[]; forming: Candle | null; lastClosedAt: number | null
   historyReady: boolean; latestClosed: boolean; dailyRemaining: number
@@ -25,10 +25,10 @@ const nextUtc = (now:number) => (Math.floor(now/DAY)+1)*DAY
 function integer(value: string | null): number | null {
   return value !== null && /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null
 }
-export function parseOtcSnapshot(raw: unknown, fetchedAt:number, dailyRemaining:number): OtcSnapshot {
-  if (!raw || typeof raw !== 'object') return bad()
+export function parseOtcSnapshot(raw: unknown, fetchedAt:number, dailyRemaining:number, symbol:OtcTrialSymbol=DEFAULT_OTC_SYMBOL): OtcSnapshot {
+  if (!isOtcTrialSymbol(symbol) || !raw || typeof raw !== 'object') return bad()
   const j = raw as Record<string,unknown>
-  if(j.ok!==true || j.sandbox===true || j.tier!=='free' || j.symbol!==SYMBOL || j.broker!=='pocketoption' ||
+  if(j.ok!==true || j.sandbox===true || j.tier!=='free' || j.symbol!==symbol || j.broker!=='pocketoption' ||
     j.tf!=='1m' || !Array.isArray(j.candles) || j.candles.length>1000 || j.candles.length===0 ||
     !Number.isSafeInteger(fetchedAt)||!Number.isSafeInteger(dailyRemaining)||dailyRemaining<0||dailyRemaining>50) return bad()
   const rows: FeedBar[] = []
@@ -59,9 +59,9 @@ export function parseOtcSnapshot(raw: unknown, fetchedAt:number, dailyRemaining:
   const historyReady=closed.length>=120
   // Diagnostic historical closed-bar confluence only; deliberately not a tradable signal.
   // A current REST snapshot has no per-tick receipt sequence or verified quote timestamp.
-  const r=historyReady?analyze(closed,'EURUSD_otc',0,{minConfidence:65,expirySeconds:60,useNewsFilter:false,
+  const r=historyReady?analyze(closed,OTC_TRIAL_PAIRS[symbol].asset,0,{minConfidence:65,expirySeconds:60,useNewsFilter:false,
     asOfMs:lastClosedAt!+1}):null
-  return {source:'OTCFeed',symbol:SYMBOL,tier:'free',fetchedAt,total:rows.length,closedCount:closedRows.length,
+  return {source:'OTCFeed',symbol,tier:'free',fetchedAt,total:rows.length,closedCount:closedRows.length,
     contiguous:closed.length,gapCount,closed:closed.slice(-500),forming,lastClosedAt,historyReady,latestClosed,
     dailyRemaining,score:r&&Number.isFinite(r.score)?r.score:null,regime:r?.regime??null,
     decision:'WAIT',reason:!historyReady?'Insufficient contiguous closed history':!latestClosed?'Stale or missing latest closed M1':
@@ -69,21 +69,23 @@ export function parseOtcSnapshot(raw: unknown, fetchedAt:number, dailyRemaining:
 }
 
 export function createOtcFeed(fetcher:typeof fetch=fetch,now:()=>number=Date.now) {
-  let pending:Promise<OtcSnapshot>|null=null
-  let cached:OtcSnapshot|null=null
+  let pending:{symbol:OtcTrialSymbol;task:Promise<OtcSnapshot>}|null=null
+  const cached=new Map<OtcTrialSymbol,OtcSnapshot>()
   let day=-1,attempts=0,blockedUntil=0
-  return async (key:string|undefined):Promise<OtcSnapshot>=>{
+  return async (key:string|undefined,symbol:OtcTrialSymbol=DEFAULT_OTC_SYMBOL):Promise<OtcSnapshot>=>{
+    if(!isOtcTrialSymbol(symbol))throw new FeedError(400,'Unsupported Pocket Option pair')
     if(!key||!/^otcf_[A-Za-z0-9_-]{16,}$/.test(key))throw new FeedError(503,'OTCFeed key not configured')
     const t=now()
-    if(Math.floor(t/DAY)!==day){day=Math.floor(t/DAY);attempts=0;blockedUntil=0;cached=null}
+    if(Math.floor(t/DAY)!==day){day=Math.floor(t/DAY);attempts=0;blockedUntil=0;cached.clear()}
     if(t<blockedUntil)throw new FeedError(429,'Provider quota or cooldown; wait before retrying')
-    if(cached&&t-cached.fetchedAt<MINUTE)return cached
-    if(pending)return pending
+    const hit=cached.get(symbol)
+    if(hit&&t-hit.fetchedAt<MINUTE&&Math.floor(t/MINUTE)===Math.floor(hit.fetchedAt/MINUTE))return hit
+    if(pending){if(pending.symbol===symbol)return pending.task;throw new FeedError(429,'Another pair is loading; try again after it finishes')}
     if(attempts>=48)throw new FeedError(429,'Trial daily request budget used')
     attempts++
     const task=(async()=>{
       let response:Response
-      try{response=await fetcher(URL,{headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(10000)})}
+      try{response=await fetcher(URL+'?symbol='+encodeURIComponent(symbol)+'&tf=1m&limit=1000',{headers:{Authorization:'Bearer '+key},cache:'no-store',redirect:'error',signal:AbortSignal.timeout(10000)})}
       catch{throw new FeedError(502,'OTCFeed connection unavailable')}
       if(response.status===429) {
         const retry=integer(response.headers.get('retry-after'))
@@ -96,11 +98,12 @@ export function createOtcFeed(fetcher:typeof fetch=fetch,now:()=>number=Date.now
       if(remaining===0)blockedUntil=nextUtc(t)
       let body:unknown
       try {body=await response.json()}catch{throw new FeedError(502,'OTCFeed response unreadable')}
-      cached=parseOtcSnapshot(body,now(),remaining)
-      return cached
+      const result=parseOtcSnapshot(body,now(),remaining,symbol)
+      cached.set(symbol,result)
+      return result
     })()
-    pending=task
-    try{return await task}finally{if(pending===task)pending=null}
+    pending={symbol,task}
+    try{return await task}finally{if(pending?.task===task)pending=null}
   }
 }
 export const loadOtcSnapshot=createOtcFeed()

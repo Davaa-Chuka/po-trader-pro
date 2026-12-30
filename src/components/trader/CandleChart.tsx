@@ -195,7 +195,7 @@ const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : use
 
 const NO_TRADES: TradeRecord[] = []
 const NO_SIGNALS: Signal[] = []
-export function CandleChart({ asset, timeframe = 1, snapshot }: { asset: string; timeframe?: 1 | 5 | 15; snapshot?:{candles:Candle[];forming:Candle|null} }) {
+export function CandleChart({ asset, timeframe = 1, snapshot }: { asset: string; timeframe?: 1 | 5 | 15; snapshot?:{candles:Candle[];forming:Candle|null;priceDigits?:number} }) {
   // Snapshot data stays separate from the live/scanner store and trade overlays.
   const candles = useTrader(s => snapshot ? snapshot.candles : s.candles)
   const forming = useTrader(s => snapshot ? snapshot.forming : s.forming)
@@ -823,7 +823,7 @@ export function CandleChart({ asset, timeframe = 1, snapshot }: { asset: string;
       data, series, hasForming:
         forming != null && data.length > 0
         && data[data.length - 1].time === Math.floor(forming.time / bucketSec) * bucketSec,
-      livePrice, trades, signals, panel, asset, timeframe, priceDigits:snapshot?5:undefined,
+      livePrice, trades, signals, panel, asset, timeframe, priceDigits:snapshot?(snapshot.priceDigits??5):undefined,
     }
     const n = data.length
     if (n > 0) {

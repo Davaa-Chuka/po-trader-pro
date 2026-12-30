@@ -1,6 +1,7 @@
 // Manual research entry point. Keep out of HTTP, scanner, preview and trade paths.
 import { analyze, validSeries } from './signal-engine'
 import type { Candle, SignalComponents } from './types'
+import { isOtcTrialSymbol, type OtcTrialSymbol } from './otc-symbols'
 
 const paths = 10000
 const minute = 60000
@@ -8,7 +9,7 @@ type Counts = { up:number; down:number; tie:number }
 type Side = 'call'|'put'
 export type ClosedInput = {
   source:'OTCFeed'|'OTCFeed-sandbox'
-  symbol:'po.EURUSD_otc'|'po.GBPUSD_otc'
+  symbol:OtcTrialSymbol
   phase:'closed-M1'
   asOfMs:number
   bars:readonly (Candle & {complete:true; forming?:false})[]
@@ -82,7 +83,7 @@ function sample(bars:readonly Candle[],seed:number,lag:1|2=1) {
 /** Historical replay clock only. Input must be the verified closed prefix from one source. */
 export function replayM1(input:ClosedInput):ResearchResult {
   if(!input || input.phase!=='closed-M1'||!['OTCFeed','OTCFeed-sandbox'].includes(input.source)||
-     !['po.EURUSD_otc','po.GBPUSD_otc'].includes(input.symbol))
+     !isOtcTrialSymbol(input.symbol)||(input.source==='OTCFeed-sandbox'&&!['po.EURUSD_otc','po.GBPUSD_otc'].includes(input.symbol)))
     return {status:'unavailable',actionable:false,reason:'source'}
   const {bars,asOfMs,symbol,source,phase}=input
   if(!Array.isArray(bars)||bars.length<120||bars.length>1000||
@@ -118,11 +119,11 @@ export function replayM1(input:ClosedInput):ResearchResult {
 
 /** Accept a validated GM snapshot, never a forming candle or a replay clock. */
 export function inspectSnapshot(s:{
-  source:'OTCFeed';symbol:'po.EURUSD_otc';tier:'free';fetchedAt:number
+  source:'OTCFeed';symbol:OtcTrialSymbol;tier:'free';fetchedAt:number
   latestClosed:boolean;historyReady:boolean;closed:Candle[]
 }):ResearchResult {
   const now=Date.now()
-  if(!s||s.source!=='OTCFeed'||s.tier!=='free'||s.symbol!=='po.EURUSD_otc')
+  if(!s||s.source!=='OTCFeed'||s.tier!=='free'||!isOtcTrialSymbol(s.symbol))
     return {status:'unavailable',actionable:false,reason:'source'}
   if(!s.latestClosed||!s.historyReady||!Number.isSafeInteger(s.fetchedAt)||s.fetchedAt>now||
      Math.floor(s.fetchedAt/minute)!==Math.floor(now/minute))
