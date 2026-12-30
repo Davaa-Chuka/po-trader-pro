@@ -13,6 +13,18 @@ export type ClosedInput = {
   asOfMs:number
   bars:readonly (Candle & {complete:true; forming?:false})[]
 }
+type Simulation=null|{
+      paths:10000; seed:number; history:Counts; draws:Counts
+      upGivenMove:number; empiricalUpGivenMove:number
+      monteCarloSE:number; historicalWilson:[number,number]; evidence:Side|'uncertain'
+    }
+export type NextM1Research = {
+  model:'body-transition-lag2-v1'; horizon:2; asOfMs:number; entryAt:number; expiresAt:number
+  direction:Side|'wait'; reason:'insufficient'|'uncertain'|'directional'
+  simulation:Simulation; actionable:false; calibratedProbability:null
+  coreContext:'core-wait'|'inconclusive'|'agree'|'disagree'
+}
+
 export type ResearchResult =
   | { status:'unavailable'; reason:'source'|'history'|'stale'; actionable:false }
   | {
@@ -22,11 +34,8 @@ export type ResearchResult =
     core:{direction:Side|'wait'; score:number; regime:string; components:SignalComponents}
     consensus:'core-wait'|'inconclusive'|'agree'|'disagree'
     calibratedProbability:null
-    simulation:null|{
-      paths:10000; seed:number; history:Counts; draws:Counts
-      upGivenMove:number; empiricalUpGivenMove:number
-      monteCarloSE:number; historicalWilson:[number,number]; evidence:Side|'uncertain'
-    }
+    simulation:Simulation
+    nextM1:NextM1Research
   }
 
 function wilson(k:number,n:number):[number,number] {
@@ -36,12 +45,12 @@ function wilson(k:number,n:number):[number,number] {
   return [Math.max(0,center-half),Math.min(1,center+half)]
 }
 
-function sample(bars:readonly Candle[],seed:number) {
+function sample(bars:readonly Candle[],seed:number,lag:1|2=1) {
   const sign=(c:Candle)=>Math.sign(c.close-c.open)
   const current=sign(bars[bars.length-1])
   const history:Counts={up:0,down:0,tie:0}
-  for(let i=1;i<bars.length;i++){
-    if(sign(bars[i-1])!==current)continue
+  for(let i=lag;i<bars.length;i++){
+    if(sign(bars[i-lag])!==current)continue
     const outcome=sign(bars[i])
     if(outcome>0)history.up++
     else if(outcome<0)history.down++
@@ -88,7 +97,21 @@ export function replayM1(input:ClosedInput):ResearchResult {
   const simulation=sample(bars,((entryAt/1000 ^ 0x09c0ffee)>>>0)||1)
   const consensus=direction==='wait'?'core-wait':!simulation||simulation.evidence==='uncertain'
     ?'inconclusive':simulation.evidence===direction?'agree':'disagree'
-  return {status:'research',actionable:false,model:'body-transition-v1',source,symbol,phase,
+  // The current minute is unseen. Match the last closed sign to historical
+  // predecessors whose second successor has already closed, skipping the bridge.
+  const nextEntry=entryAt+minute
+  const lag2=sample(bars,((nextEntry/1000 ^ 0x11c0ffee)>>>0)||1,2)
+  const estimate=lag2?.evidence
+  const nextDirection=estimate==='call'||estimate==='put'?estimate:'wait'
+  const nextM1:NextM1Research={
+    model:'body-transition-lag2-v1',horizon:2,asOfMs,entryAt:nextEntry,expiresAt:nextEntry+minute,
+    direction:nextDirection,simulation:lag2,actionable:false,calibratedProbability:null,
+    reason:!lag2?'insufficient':nextDirection==='wait'?'uncertain':'directional',
+    // Cross-horizon comparison only. The existing score cannot vote twice.
+    coreContext:direction==='wait'?'core-wait':nextDirection==='wait'?'inconclusive':
+      direction===nextDirection?'agree':'disagree'
+  }
+  return {nextM1,status:'research',actionable:false,model:'body-transition-v1',source,symbol,phase,
     asOfMs,entryAt,expiresAt:entryAt+minute,historySize:bars.length,simulation,consensus,
     core:{direction,score:a.score,regime:a.regime,components:a.components},calibratedProbability:null}
 }

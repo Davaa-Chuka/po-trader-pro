@@ -24,7 +24,7 @@ export function OTCFeedPanel(){
       <strong className="text-sm text-sky-200">OTCFeed · Pocket Option EUR/USD OTC</strong>
       <button type="button" disabled={busy} onClick={refresh} className="rounded-md bg-sky-800 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40">{busy?'Loading…':'Fetch M1 snapshot'}</button>
     </div>
-    <p className="mt-1 text-xs text-zinc-400">Read-only research · free 50 requests/day · manual refresh · no trade orders</p>
+    <p className="mt-1 text-xs text-zinc-400">Бодит ханш · гар аргаар шинэчилнэ · 50 requests/day · автомат оролтгүй</p>
     {err&&<p role="alert" className="mt-2 text-xs text-amber-300">{err}</p>}
     {data&&<>
       <div className="mt-2 space-y-1 text-xs text-zinc-300">
@@ -36,6 +36,7 @@ export function OTCFeedPanel(){
         <div className="font-semibold text-amber-300">WAIT · {data.reason}</div>
       </div>
       <OtcResearchSummary research={research}/>
+      <p className="text-xs text-zinc-400">Чарт нь {new Date(data.fetchedAt).toLocaleTimeString()}-д татсан тоон мэдээлэл. Тасралтгүй live урсгал биш.</p>
       <CandleChart asset="EURUSD_otc" timeframe={1} snapshot={{candles:data.closed,forming:data.forming}}/>
     </>}
   </section>
