@@ -206,7 +206,7 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
   else if (snap.ema9 < snap.ema21 && snap.ema21 < snap.ema50) emaScore = -1
   else {
     // partial alignment: use 9 vs 21
-    emaScore = snap.ema9 > snap.ema21 ? 0.4 : -0.4
+    emaScore = Math.sign(snap.ema9 - snap.ema21) * 0.4
   }
 
   // 2. RSI — regime-dependent interpretation
@@ -335,8 +335,9 @@ function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptio
     const avgRange = avg(candles.slice(Math.max(0, i - 20), i).map(c => c.high - c.low))
     const lastRange = candles[i].high - candles[i].low
     const expansion = clamp(lastRange / (avgRange || 1e-9), 0, 2)
-    momentumScore = ((bull - bear) / 3) * 0.7 + Math.sign(bull - bear) * (expansion - 1) * 0.3
-    momentumScore = clamp(momentumScore, -1, 1)
+    // Range is unsigned. Contraction can exhaust the body vote, never invert it.
+    const vote = ((bull - bear) / 3) * 0.7
+    momentumScore = adjustMagnitude(vote, (expansion - 1) * 0.3) || 0
     if (regime === 'ranging') {
       // same capitulation neutralization for momentum at band extremes
       const bandRange = snap.bbUpper - snap.bbLower

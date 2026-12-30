@@ -91,7 +91,12 @@ export function bollinger(closes: number[], period = 20, mult = 2) {
   const upper: number[] = []
   const lower: number[] = []
   const bandwidth: number[] = []
+  let runStart = 0
   for (let i = 0; i < closes.length; i++) {
+    if (closes[i] !== closes[i - 1]) runStart = i
+    // An exactly constant window has an exact mean. Rolling-sum drift
+    // would otherwise create spurious variance and bypass the flat guard.
+    if (i - runStart + 1 >= period) mid[i] = closes[i]
     if (i < period - 1) {
       upper.push(NaN); lower.push(NaN); bandwidth.push(NaN)
       continue
