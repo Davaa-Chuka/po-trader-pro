@@ -11,11 +11,12 @@ import {
 import { cn } from '@/lib/utils'
 
 interface HourBucket { hour: number; trades: number; wins: number; losses: number; profit: number }
-interface Split { trades: number; wins: number; profit: number }
-interface AssetRow { asset: string; trades: number; wins: number; winRate: number; profit: number }
+interface Split { trades: number; decided:number; wins: number; profit: number }
+interface AssetRow { asset: string; trades: number; decided:number; wins: number; winRate: number; profit: number }
 interface DayBucket { date: string; label: string; trades: number; wins: number; profit: number }
 interface CalBin { label: string; lo: number; hi: number; trades: number; wins: number; wr: number }
 interface Stats {
+  scope?:{market:string;accountMode:string;limit:number;score:string}
   totalTrades: number; wins: number; losses: number; winRate: number; profit: number
   curve: number[]; byAsset: AssetRow[]; volume: number
   hourly: HourBucket[]
@@ -26,12 +27,13 @@ interface Stats {
   confidence: { wins: number | null; losses: number | null }
   today: { trades: number; wins: number; losses: number; winRate: number; profit: number }
   calibration?: CalBin[]
-  risk?: { maxDrawdown: number; profitFactor: number; roi: number }
+  risk?: { maxDrawdown: number; profitFactor: number|null; noLosses?:boolean; roi: number }
 }
 
 export function AnalyticsPanel() {
   const [stats, setStats] = useState<Stats | null>(null)
   const [loading, setLoading] = useState(false)
+  const [error,setError]=useState('')
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const tradesVersion = useTrader(s => s.trades.length)
   const settledCount = useTrader(s => s.trades.filter(t => t.status !== 'open').length)
@@ -41,9 +43,9 @@ export function AnalyticsPanel() {
   const load = useCallback(() => {
     setLoading(true)
     fetch('/api/stats', { cache: 'no-store' })
-      .then(r => r.json())
-      .then(d => { if (d) setStats(d) })
-      .catch(() => {})
+      .then(async r=>{if(!r.ok)throw Error();return r.json()})
+      .then(d=>{if(d?.scope?.market!=='simulation'||!Number.isFinite(d.totalTrades))throw Error();setStats(d);setError('')})
+      .catch(()=>{setError('Statistics unavailable — retry');setStats(null)})
       .finally(() => setLoading(false))
   }, [])
 
@@ -51,9 +53,9 @@ export function AnalyticsPanel() {
     let alive = true
     const run = () => {
       fetch('/api/stats', { cache: 'no-store' })
-        .then(r => r.json())
-        .then(d => { if (alive && d) setStats(d) })
-        .catch(() => {})
+        .then(async r=>{if(!r.ok)throw Error();return r.json()})
+        .then(d=>{if(d?.scope?.market!=='simulation'||!Number.isFinite(d.totalTrades))throw Error();if(alive){setStats(d);setError('')}})
+        .catch(()=>{if(alive){setStats(null);setError('Statistics unavailable — retry')}})
     }
     run()
     const t = setInterval(run, 30_000)
@@ -130,7 +132,7 @@ export function AnalyticsPanel() {
     ctx.fill()
   }, [stats])
 
-  const hasData = (stats?.totalTrades ?? 0) > 0
+  const hasData = stats !== null && stats.totalTrades > 0
   const maxHourTrades = Math.max(1, ...(stats?.hourly?.map(h => h.trades) ?? [1]))
   const topAssets = (stats?.byAsset ?? []).slice(0, 6)
   const days = stats?.daily14 ?? []
@@ -147,7 +149,7 @@ export function AnalyticsPanel() {
       <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
         <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-400">
           <BarChart3 className="h-3.5 w-3.5 text-emerald-500" />
-          Performance Analytics
+          Simulation Analytics
           {stats && (
             <span className="ml-1 rounded bg-zinc-900 px-1.5 py-0.5 text-[9px] font-bold text-zinc-500">
               {stats.totalTrades} trades
@@ -168,18 +170,18 @@ export function AnalyticsPanel() {
       {!hasData ? (
         <div className="flex flex-1 flex-col items-center justify-center px-4 py-6 text-center">
           <BarChart3 className="mb-2 h-8 w-8 text-zinc-800" />
-          <p className="text-[11px] font-medium text-zinc-500">No settled trades yet</p>
+          <p className="text-[11px] font-medium text-zinc-500">{error||'No settled simulation trades yet'}</p>
           <p className="mt-1 max-w-[240px] text-[10px] leading-relaxed text-zinc-600">
-            Analytics populate automatically as the bot settles trades — equity curve, hourly
-            edge, per-asset accuracy and streaks.
+            Observed simulation outcomes only. This does not establish live market accuracy.
           </p>
         </div>
       ) : (
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
+          <p className="text-[10px] text-amber-300">Local synthetic simulation · maximum latest {stats.scope?.limit??1000} settled records · not live-market performance.</p>
           {/* today summary + risk metrics */}
           <div className="grid grid-cols-4 gap-1.5">
             <MiniStat label="Today" value={`${stats.today.trades}t`} icon={CalendarClock} />
-            <MiniStat label="Today WR" value={stats.today.trades ? `${stats.today.winRate}%` : '—'} icon={Gauge}
+            <MiniStat label="Today WR" value={stats.today.wins+stats.today.losses ? `${stats.today.winRate}%` : '—'} icon={Gauge}
               tone={stats.today.winRate >= 60 ? 'emerald' : stats.today.winRate >= 52 ? 'amber' : 'zinc'} />
             <MiniStat label="Today P/L" value={`${stats.today.profit >= 0 ? '+' : ''}$${stats.today.profit.toFixed(2)}`}
               icon={stats.today.profit >= 0 ? ArrowUpRight : ArrowDownRight}
@@ -189,10 +191,10 @@ export function AnalyticsPanel() {
               icon={ArrowDownRight} tone="red" title="Largest peak-to-trough drop of the equity curve" />
             <MiniStat
               label="Profit factor"
-              value={stats.risk?.profitFactor === Infinity || (stats.risk?.profitFactor ?? 0) > 99 ? '∞' : `${(stats.risk?.profitFactor ?? 0).toFixed(2)}`}
+              value={stats.risk?.profitFactor==null?'—':stats.risk.profitFactor.toFixed(2)}
               icon={Scale}
               tone={(stats.risk?.profitFactor ?? 0) >= 1 ? 'emerald' : 'red'}
-              title="Gross wins ÷ gross losses — above 1.0 is profitable" />
+              title="Gross simulated wins divided by gross losses; undefined when no losses" />
             <MiniStat label="ROI on volume" value={`${(stats.risk?.roi ?? 0) >= 0 ? '+' : ''}${(stats.risk?.roi ?? 0).toFixed(1)}%`}
               icon={Percent}
               tone={(stats.risk?.roi ?? 0) >= 0 ? 'emerald' : 'red'} title="Total profit ÷ total staked volume" />
@@ -298,64 +300,27 @@ export function AnalyticsPanel() {
             </div>
           )}
 
-          {/* confidence calibration — predicted vs realized win-rate */}
+          {/* Descriptive score bins, NOT probability calibration. */}
           {(stats.calibration?.length ?? 0) > 0 && (
             <div>
-              <div className="mb-1 flex items-center justify-between">
-                <SectionTitle className="mb-0">Calibration — confidence vs realized WR</SectionTitle>
-                <Target className="h-3 w-3 text-zinc-600" />
-              </div>
+              <SectionTitle>Observed simulation outcome by strength</SectionTitle>
               <div className="space-y-1 rounded-lg border border-zinc-800/80 bg-zinc-900/30 p-2">
-                {stats.calibration!.map(b => {
-                  const predicted = (b.lo + b.hi) / 2
-                  const delta = Math.round((b.wr - predicted) * 10) / 10
-                  return (
-                    <div key={b.label} className="cal-row flex items-center gap-2 rounded-sm px-1 -mx-1" title={`${b.label}% confidence → ${b.wins}/${b.trades} wins (${b.wr}% realized vs ${predicted}% predicted)`}>
-                      <span className="w-[42px] shrink-0 font-mono text-[9px] font-bold text-zinc-500">{b.label}</span>
-                      <div className="relative h-4 flex-1 overflow-hidden rounded-sm bg-zinc-900/70">
-                        {/* breakeven guide 52.1% */}
-                        <div className="absolute inset-y-0" style={{ left: '52.1%' }}>
-                          <div className="h-full w-px bg-zinc-600/50" />
-                        </div>
-                        {/* predicted marker (bin midpoint) */}
-                        <div className="absolute inset-y-0" style={{ left: `${predicted}%` }}>
-                          <div className="h-full w-[2px] bg-zinc-400/70" />
-                        </div>
-                        {/* realized bar */}
-                        <div
-                          className={cn(
-                            'absolute inset-y-0 left-0 rounded-sm',
-                            delta >= 0 ? 'bg-emerald-600/70' : 'bg-red-600/70'
-                          )}
-                          style={{ width: `${Math.min(100, b.wr)}%` }}
-                        />
-                      </div>
-                      <span className={cn(
-                        'w-[38px] shrink-0 text-right font-mono text-[10px] font-bold tabular-nums',
-                        b.wr >= 60 ? 'text-emerald-400' : b.wr >= 52.1 ? 'text-amber-400' : 'text-red-400'
-                      )}>
-                        {b.wr}%
-                      </span>
-                      <span className={cn(
-                        'w-[34px] shrink-0 text-right font-mono text-[9px] font-bold tabular-nums',
-                        delta >= 0 ? 'text-emerald-500/90' : 'text-red-500/90'
-                      )}>
-                        {delta >= 0 ? '+' : ''}{delta}pp
-                      </span>
-                      <span className="w-[26px] shrink-0 text-right font-mono text-[9px] text-zinc-600">{b.trades}t</span>
-                    </div>
-                  )
-                })}
-                <p className="pt-0.5 text-[8px] leading-relaxed text-zinc-600">
-                  Bar = realized WR · solid line = predicted (bin midpoint) · dashed = breakeven 52.1% · negative deltas mean the engine over-rates its confidence in that bucket
-                </p>
+                {stats.calibration!.map(b=>(
+                  <div key={b.label} className="rounded border border-zinc-800/50 px-2 py-1" title={b.label}>
+                    <div className="flex justify-between gap-2 text-[9px] text-zinc-400"><span>{b.label}</span><span>{b.wins}/{b.trades} decided</span></div>
+                    <div className="flex items-center gap-2"><div className="h-3 flex-1 overflow-hidden rounded bg-zinc-900"><div className="h-full bg-zinc-500" style={{width:b.wr+'%'}}/></div>
+                      <span className="text-[10px] text-zinc-300">{b.wr}% observed</span></div>
+                    {b.trades<30&&<div className="text-[9px] text-amber-300">Small sample</div>}
+                  </div>
+                ))}
+                <p className="text-[9px] text-zinc-500">Score bins are not predicted probabilities. No calibration or market accuracy is established.</p>
               </div>
             </div>
           )}
 
           {/* hourly heatmap */}
           <div>
-            <SectionTitle>Win-rate by hour</SectionTitle>
+            <SectionTitle>Observed win rate by hour (UTC)</SectionTitle>
             <div className="grid grid-cols-12 gap-[3px]">
               {stats.hourly.map(h => {
                 const wr = h.wins + h.losses > 0 ? (h.wins / (h.wins + h.losses)) * 100 : -1
@@ -383,9 +348,9 @@ export function AnalyticsPanel() {
             <div className="mt-1 flex items-center justify-between text-[8px] text-zinc-600">
               <span>darker = fewer trades</span>
               <span className="flex items-center gap-1">
-                <span className="inline-block h-2 w-2 rounded-sm bg-red-950/70" /> loss-heavy
-                <span className="ml-1 inline-block h-2 w-2 rounded-sm bg-amber-950/60" /> marginal
-                <span className="ml-1 inline-block h-2 w-2 rounded-sm bg-emerald-950/70" /> edge
+                <span className="inline-block h-2 w-2 rounded-sm bg-red-950/70" /> below 52%
+                <span className="ml-1 inline-block h-2 w-2 rounded-sm bg-amber-950/60" /> 52–59%
+                <span className="ml-1 inline-block h-2 w-2 rounded-sm bg-emerald-950/70" /> ≥60%
               </span>
             </div>
           </div>
@@ -393,7 +358,7 @@ export function AnalyticsPanel() {
           {/* per-asset bars */}
           {topAssets.length > 0 && (
             <div>
-              <SectionTitle>Per-asset accuracy</SectionTitle>
+              <SectionTitle>Per-asset observed simulation outcomes</SectionTitle>
               <div className="space-y-1.5">
                 {topAssets.map(a => (
                   <div key={a.asset} className="flex items-center gap-2">
@@ -405,15 +370,13 @@ export function AnalyticsPanel() {
                         className={cn('absolute inset-y-0 left-0 rounded-sm opacity-80', wrColor(a.winRate))}
                         style={{ width: `${a.winRate}%` }}
                       />
-                      <div className="absolute inset-y-0" style={{ left: '52.1%' }}>
-                        <div className="h-full w-px bg-zinc-500/60" />
-                      </div>
+
                     </div>
                     <span className={cn(
                       'w-9 shrink-0 text-right font-mono text-[10px] font-bold tabular-nums',
                       a.winRate >= 60 ? 'text-emerald-400' : a.winRate >= 52 ? 'text-amber-400' : 'text-red-400'
                     )}>
-                      {a.winRate}%
+                      {a.decided ? a.winRate+'%' : '—'}
                     </span>
                     <span className={cn(
                       'w-14 shrink-0 text-right font-mono text-[10px] tabular-nums',
@@ -423,7 +386,7 @@ export function AnalyticsPanel() {
                     </span>
                   </div>
                 ))}
-                <p className="text-[8px] text-zinc-600">White line = breakeven 52.1% (92% payout) · win-rate over {stats.totalTrades} trades</p>
+                <p className="text-[8px] text-zinc-600">Draws excluded from win-rate. {stats.totalTrades} settled simulation records; payouts may differ.</p>
               </div>
             </div>
           )}
@@ -465,15 +428,15 @@ export function AnalyticsPanel() {
             <MiniStat
               label="Loss streak" value={`${stats.streaks.maxLossStreak}▼`}
               icon={Snowflake} tone="red"
-              title="Longest consecutive losses — size martingale accordingly"
+              title="Longest observed consecutive simulation losses"
             />
             <MiniStat
-              label="Avg conf (W)" value={stats.confidence.wins != null ? `${stats.confidence.wins}%` : '—'}
-              icon={Gauge} tone="emerald" title="Average signal confidence of winning trades"
+              label="Avg score (W)" value={stats.confidence.wins != null ? `${stats.confidence.wins}%` : '—'}
+              icon={Gauge} tone="emerald" title="Average signal strength of winning trades"
             />
             <MiniStat
-              label="Avg conf (L)" value={stats.confidence.losses != null ? `${stats.confidence.losses}%` : '—'}
-              icon={Gauge} tone="red" title="Average signal confidence of losing trades"
+              label="Avg score (L)" value={stats.confidence.losses != null ? `${stats.confidence.losses}%` : '—'}
+              icon={Gauge} tone="red" title="Average signal strength of losing trades"
             />
           </div>
         </div>
@@ -517,7 +480,7 @@ function SplitRow({ icon: Icon, color, label, data }: {
   icon: React.ComponentType<{ className?: string }>; color: 'emerald' | 'red' | 'zinc'
   label: string; data: Split
 }) {
-  const wr = data.trades > 0 ? Math.round((data.wins / data.trades) * 100) : 0
+  const wr = data.decided > 0 ? Math.round((data.wins / data.decided) * 100) : 0
   return (
     <div className="flex items-center gap-1.5">
       <Icon className={cn(
@@ -532,7 +495,7 @@ function SplitRow({ icon: Icon, color, label, data }: {
         />
       </div>
       <span className="w-16 shrink-0 text-right font-mono text-[9px] font-bold tabular-nums text-zinc-400">
-        {wr}% · {data.trades}t
+        {data.decided ? wr+'%' : '—'} · {data.trades}t
       </span>
     </div>
   )

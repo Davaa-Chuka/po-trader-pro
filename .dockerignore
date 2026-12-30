@@ -23,3 +23,25 @@ mini-services/po-trader/tg-config.json
 --full-page
 .DS_Store
 README.md
+
+# Private runtime persistence (SQLite sidecars + durable receipt journal)
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.receipts.json
+*.receipts.json.*.tmp
+mini-services/po-trader/tg-config.json.*.tmp
+**/*.db
+**/*.db-journal
+**/*.db-wal
+**/*.db-shm
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+**/*.receipts.json
+**/*.receipts.json.*.tmp
+**/tg-config.json
+**/tg-config.json.*.tmp
+**/.env
+**/.env.*

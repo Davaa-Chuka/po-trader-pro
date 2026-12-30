@@ -8,6 +8,7 @@ import { StatsCards } from '@/components/trader/StatsCards'
 import { TopMovers } from '@/components/trader/TopMovers'
 import { MarketWatch } from '@/components/trader/MarketWatch'
 import { SignalFeed } from '@/components/trader/SignalFeed'
+import { QuickSignal } from '@/components/trader/QuickSignal'
 import { BotPanel } from '@/components/trader/BotPanel'
 import { TradePanel } from '@/components/trader/TradePanel'
 import { TradesTable } from '@/components/trader/TradesTable'
@@ -115,7 +116,7 @@ export default function Home() {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return
-      if (e.metaKey || e.ctrlKey || e.altKey) return
+      if (e.metaKey || e.ctrlKey || e.altKey || e.repeat) return
       const k = e.key.toLowerCase()
       if (k === 'c' || k === 'p') {
         const { mode: m, manualTrade: mt } = tradeRef.current
@@ -125,11 +126,11 @@ export default function Home() {
         }
         const dir = k === 'c' ? 'call' : 'put'
         mt(dir, 1, 60)
-        toast.info(`${dir.toUpperCase()} placed via keyboard`, { description: tradeRef.current.chartAsset })
+        // The store reports acknowledgement or rejection; never claim pre-ACK success.
       } else if (k === 'b') {
         const { botRunning: running, startBot: sb, stopBot: st } = botRef.current
-        if (running) { st(); toast.info('Bot stopped (B)') }
-        else { sb(); toast.success('Bot started (B)') }
+        if (running) st()
+        else sb()
       } else if (k === '/') {
         e.preventDefault()
         const search = document.getElementById('pair-search') as HTMLInputElement | null
@@ -161,6 +162,7 @@ export default function Home() {
       )}
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-3 px-3 py-3 sm:px-5">
+        <QuickSignal />
         {/* KPI row */}
         <div className="panel-in" style={{ animationDelay: '0ms' }}>
           <StatsCards />
@@ -216,7 +218,7 @@ export default function Home() {
           </div>
 
           <div className="flex min-h-[420px] min-w-0 flex-col gap-3">
-            <div className="min-h-0 flex-1">
+            <div id="scan-controls" className="min-h-0 flex-1 scroll-mt-32">
               <BotPanel />
             </div>
             <div className="h-[300px] shrink-0">
@@ -230,7 +232,7 @@ export default function Home() {
           <div className="h-[420px] min-w-0 lg:col-span-3">
             <MarketWatch />
           </div>
-          <div className="h-[420px] min-w-0 lg:col-span-4">
+          <div id="signal-history" className="h-[420px] min-w-0 scroll-mt-32 lg:col-span-4">
             <SignalFeed />
           </div>
           <div className="h-[420px] min-w-0 lg:col-span-5">

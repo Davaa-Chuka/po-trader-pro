@@ -25,7 +25,7 @@ type Platform = 'deriv' | 'pocket' | 'sim'
 
 export function ConnectDialog({ children }: { children: React.ReactNode }) {
   const { connectLive, connectDeriv, startSim, mode, deriv } = useTrader()
-  const [platform, setPlatform] = useState<Platform>('deriv')
+  const [platform, setPlatform] = useState<Platform>('sim')
   const [ssid, setSsid] = useState('')
   const [region, setRegion] = useState('api-l')
   const [token, setToken] = useState('')
@@ -34,11 +34,13 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
   const handleConnectPo = () => {
     if (!ssid.trim()) return
     connectLive(ssid.trim(), region)
+    setSsid('')
     setOpen(false)
   }
 
   const handleConnectDeriv = () => {
     connectDeriv(token.trim() || undefined)
+    setToken('')
     setOpen(false)
   }
 
@@ -108,8 +110,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
                   60+ symbols: forex majors, crypto, commodities, stock indices +{' '}
                   <strong>synthetic indices that trade 24/7 (even weekends!)</strong> Forex closes on
                   weekends — synthetics &amp; crypto keep moving. Without a token you get live data
-                  with <strong>paper trading</strong>; with a token you trade your real Deriv demo or
-                  real account.
+                  for analysis only. Broker order execution has not been validated in this web test release.
                 </span>
               </p>
             </div>
@@ -128,16 +129,14 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
                 type="password"
                 value={token}
                 onChange={(e) => setToken(e.target.value)}
-                placeholder="Paste token to trade your Deriv account (leave empty for live data + paper trading)"
+                placeholder="Optional read-only data token; leave empty for public data"
                 className="border-zinc-800 bg-zinc-900 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
               />
               <p className="flex items-start gap-2 text-[11px] text-zinc-500">
                 <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
                 <span>
                   Get a token: <strong>app.deriv.com</strong> → Account Settings → <strong>API token</strong> →
-                  enable <em>Read</em> + <em>Trade</em> scopes. A token created on your{' '}
-                  <strong>virtual (demo)</strong> account trades demo funds; one from your{' '}
-                  <strong>real</strong> account trades real money. Tokens stay on your server.
+                  Use the minimum required read permission. Do not enter a real-money token during testing.
                 </span>
               </p>
             </div>
@@ -162,7 +161,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
             {mode === 'deriv' && (
               <p className="text-center text-[11px] text-emerald-400/80">
                 Deriv mode active · {deriv.symbolsAvailable}/{deriv.symbolsTotal} symbols live
-                {deriv.authorized ? ' · API account connected' : ' · paper trading'}
+                {deriv.authorized ? ' · API account connected' : ' · data only'}
               </p>
             )}
           </div>
@@ -174,9 +173,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
               <p className="flex items-start gap-2">
                 <Info className="mt-0.5 h-4 w-4 shrink-0" />
                 <span>
-                  Pocket Option has <strong>Forex OTC pairs that stay open on weekends</strong> plus live
-                  forex, crypto &amp; commodities on weekdays. Connect with your session cookie to trade
-                  your <strong>demo</strong> or <strong>real</strong> PO account.
+                  Pocket Option has <strong>Forex OTC pairs that stay open on weekends</strong> plus live markets. Pocket Option connection and quote parity still require independent validation; use local Simulation to test the interface first.
                 </span>
               </p>
             </div>
@@ -185,14 +182,14 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
               <Label htmlFor="ssid" className="text-zinc-300">SSID Cookie</Label>
               <Input
                 id="ssid"
+                type="password"
                 value={ssid}
                 onChange={(e) => setSsid(e.target.value)}
                 placeholder='42%5B%22auth%22%2C%7B%22session%22%3A%22a%3A4%3A...'
                 className="border-zinc-800 bg-zinc-900 font-mono text-xs text-zinc-100 placeholder:text-zinc-600"
               />
               <p className="text-[11px] text-zinc-500">
-                Log into pocketoption.com → DevTools (F12) → Application → Cookies → copy the{' '}
-                <code className="rounded bg-zinc-800 px-1">ssid</code> value.
+                Use only an authorized DEMO session. Enter credentials privately in your authenticated app; never share them in chat. The unofficial feed is not independently verified.
               </p>
             </div>
 
@@ -220,7 +217,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
                     <Label htmlFor="po-demo" className="text-zinc-300">Demo</Label>
                   </div>
                   <div className="flex items-center space-x-2">
-                    <RadioGroupItem value="real" id="po-real" className="border-red-700 text-red-500" />
+                    <RadioGroupItem disabled value="real" id="po-real" className="border-red-700 text-red-500" />
                     <Label htmlFor="po-real" className="text-zinc-300">Real</Label>
                   </div>
                 </RadioGroup>
@@ -255,9 +252,7 @@ export function ConnectDialog({ children }: { children: React.ReactNode }) {
               <p className="flex items-start gap-2">
                 <MessageSquareText className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
                 <span>
-                  Synthetic market engine with realistic price action — perfect for testing the bot,
-                  signals, martingale and risk settings without any external account. Demo $10,000 /
-                  real $1,000 simulated balances.
+                  Local synthetic data for testing the scanner, indicators and risk settings without any external account. This is not Pocket Option OTC market data and does not establish prediction accuracy.
                 </span>
               </p>
             </div>

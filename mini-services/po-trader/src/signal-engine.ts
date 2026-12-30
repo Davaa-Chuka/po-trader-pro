@@ -2,8 +2,7 @@
 // Research conclusion: single indicators fail on 1-min binary options.
 // This engine combines 8 weighted components, adapts weights to market regime
 // (trending vs ranging), applies volatility + news filters, and only emits a
-// signal when confidence exceeds the threshold AND the payout-adjusted
-// expected edge is positive.
+// heuristic score above threshold. No probability or expected return is inferred.
 
 import type { Candle, Signal, SignalComponents } from './types'
 import {
@@ -16,9 +15,8 @@ export interface EngineOptions {
   newsBias?: number | null // -1 (bearish news) .. +1 (bullish news) for this asset
   useNewsFilter?: boolean
   useHtf?: boolean // v5: include M15 higher-timeframe confluence (default true)
-  // v9: per-asset empirical win-rate (from settled bot trades) — blended into
-  // the payout-adjusted edge estimate so the engine stops trading assets whose
-  // live results disprove the theoretical confidence
+  // Legacy input ignored until independently calibrated outcomes exist.
+  asOfMs?: number
   assetWinRate?: { wr: number; trades: number } | null
 }
 
@@ -48,8 +46,8 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     bbLower: NaN, bbPctB: NaN, bbBandwidth: NaN, atr: NaN, atrAvg: NaN, adx: NaN,
     pattern: 'n/a',
   }
-  if (n < 60) {
-    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: ['Not enough candle history'], indicatorSnapshot: emptySnap }
+  if (n < 60 || !validSeries(candles, opts.asOfMs) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
+    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: ['Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap }
   }
 
   const closes = candles.map(c => c.close)
@@ -85,7 +83,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   // ── Volatility filter: dead market ──
   const reasons: string[] = []
   let blocked = false // v9: hard blocks (dead market, squeeze) — no signal regardless of score
-  if (snap.atr < snap.atrAvg * 0.35) {
+  if (!Object.values(snap).every(v=>typeof v !== "number" || Number.isFinite(v)) || snap.atr <= 0 || snap.bbUpper <= snap.bbLower || snap.atr < snap.atrAvg * 0.35) {
     reasons.push('Volatility too low (dead market)')
     blocked = true
   }
@@ -121,7 +119,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   let mtfScore = 0
   const m5 = aggregateCandles(candles, 5)
   const m5n = m5.length
-  if (m5n >= 30) {
+  if (m5n >= 50) {
     const m5closes = m5.map(c => c.close)
     const me9 = ema(m5closes, 9)
     const me21 = ema(m5closes, 21)
@@ -131,7 +129,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     let trend = 0
     if (me9[j5] > me21[j5] && me21[j5] > me50[j5]) trend = 1
     else if (me9[j5] < me21[j5] && me21[j5] < me50[j5]) trend = -1
-    else trend = me9[j5] > me21[j5] ? 0.4 : -0.4
+    else trend = Math.sign(me9[j5] - me21[j5]) * 0.4
     // slope of the M5 EMA9 over the last 3 M5 candles (normalised by ATR)
     const slope = (me9[j5] - me9[Math.max(0, j5 - 3)]) / (snap.atr * 3 || 1e-9)
     const slopeC = clamp(slope, -1, 1) * 0.5
@@ -142,7 +140,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
       if (m5rsi > 55) rsiC = 0.25
       else if (m5rsi < 45) rsiC = -0.25
     }
-    mtfScore = clamp(trend * 0.6 + slopeC * Math.sign(trend === 0 ? 1 : trend) + rsiC, -1, 1)
+    mtfScore = clamp(trend * 0.6 + slopeC + rsiC, -1, 1)
     if (Math.abs(mtfScore) >= 0.7) {
       reasons.push(mtfScore > 0 ? 'M5 trend aligned (bullish)' : 'M5 trend aligned (bearish)')
     } else if (mtfScore >= 0.5) {
@@ -180,7 +178,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
       if (hRsi > 56) rsiC15 = 0.3
       else if (hRsi < 44) rsiC15 = -0.3
     }
-    htfScore = clamp(macro * 0.55 + slopeC15 * Math.sign(macro === 0 ? 1 : macro) + rsiC15, -1, 1)
+    htfScore = clamp(macro * 0.55 + slopeC15 + rsiC15, -1, 1)
     if (Math.abs(htfScore) >= 0.65) {
       reasons.push(htfScore > 0 ? 'M15 macro trend bullish' : 'M15 macro trend bearish')
     }
@@ -255,8 +253,8 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     else bbScore = (snap.bbMid - price) / ((snap.bbUpper - snap.bbLower) / 2 || 1e-9) * 0.4
   } else {
     // band walk in trend = continuation
-    if (price > snap.bbUpper * 0.999) bbScore = emaScore > 0 ? 0.5 : -0.3
-    else if (price < snap.bbLower * 1.001) bbScore = emaScore < 0 ? -0.5 : 0.3
+    if (snap.bbPctB >= 0.95) bbScore = emaScore > 0 ? 0.5 : -0.3
+    else if (snap.bbPctB <= 0.05) bbScore = emaScore < 0 ? -0.5 : 0.3
     else bbScore = clamp((price - snap.bbMid) / (snap.atr || 1e-9) * 0.25, -0.5, 0.5)
   }
 
@@ -316,12 +314,12 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     let bull = 0, bear = 0
     for (let j = Math.max(1, i - 2); j <= i; j++) {
       if (candles[j].close > candles[j].open) bull++
-      else bear++
+      else if (candles[j].close < candles[j].open) bear++
     }
     const avgRange = avg(candles.slice(Math.max(0, i - 20), i).map(c => c.high - c.low))
     const lastRange = candles[i].high - candles[i].low
     const expansion = clamp(lastRange / (avgRange || 1e-9), 0, 2)
-    momentumScore = ((bull - bear) / 3) * 0.7 + (bull > bear ? 1 : -1) * (expansion - 1) * 0.3
+    momentumScore = ((bull - bear) / 3) * 0.7 + Math.sign(bull - bear) * (expansion - 1) * 0.3
     momentumScore = clamp(momentumScore, -1, 1)
     if (regime === 'ranging') {
       // same capitulation neutralization for momentum at band extremes
@@ -337,7 +335,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   // Weights shift with regime (research: trend-following in trends, mean-reversion in ranges)
   // MTF (M5 trend) matters in both regimes — higher-timeframe alignment is the
   // single strongest confirmation for 1-min binary entries. The M15 macro trend
-  // is NOT flat-weighted: calibration showed it hurts mid-band entries, so it
+  // is used as a one-sided penalty. It
   // is applied below as a one-sided veto/bonus instead (see "M15 macro veto").
   const W = regime === 'trending'
     ? { ema: 0.24, rsi: 0.09, stoch: 0.07, macd: 0.17, bb: 0.09, pattern: 0.09, sr: 0.05, momentum: 0.09, mtf: 0.11, htf: 0 }
@@ -352,17 +350,11 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     W.bb * bbScore + W.pattern * patternScore + W.sr * srScore + W.momentum * momentumScore +
     W.mtf * mtfScore + W.htf * htfScore
 
-  // ── M15 macro veto (calibrated) ──
-  // A/B studies (24 × 2000-candle datasets, identical data per arm) showed a
-  // flat M15 weight HURTS mid-band mean-reversion entries (-5pp at thr 65/70)
-  // while dramatically improving the ≥75% band. Final design: one-sided veto —
-  // counter-macro signals are penalised (0.06 × htf magnitude), aligned ones
-  // pass unchanged. Confirmed: thr 65/70 neutral (±0.4pp), thr 75 = +5.6pp
-  // win-rate with 54% more trades.
+  // Opposing macro direction reduces magnitude without reversing the signal.
   if (useHtf && htfScore !== 0 && score !== 0) {
     const aligned = Math.sign(htfScore) === Math.sign(score)
     if (!aligned) {
-      score -= htfScore * Math.sign(score) * 0.06 // counter-macro penalty only
+      score = adjustMagnitude(score, -Math.abs(htfScore) * 0.06)
     }
   }
 
@@ -378,10 +370,10 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
       const diNet = clamp((diPlus - diMinus) / 100, -1, 1) // -1..+1
       const aligned = Math.sign(diNet) === Math.sign(score)
       if (aligned && Math.abs(diNet) > 0.1) {
-        score += Math.min(0.06, Math.abs(diNet) * 0.08)
+        score = adjustMagnitude(score, Math.min(0.06, Math.abs(diNet) * 0.08))
         reasons.push('DI flow aligned')
       } else if (!aligned && Math.abs(diNet) > 0.15) {
-        score -= Math.min(0.08, Math.abs(diNet) * 0.1)
+        score = adjustMagnitude(score, -Math.min(0.08, Math.abs(diNet) * 0.1))
         reasons.push('DI flow opposed — faded')
       }
     }
@@ -395,7 +387,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   {
     const stretch = (price - snap.ema21) / (snap.atr || 1e-9)
     if (regime === 'trending' && Math.abs(stretch) > 2.5) {
-      score -= Math.sign(stretch) * Math.min(0.1, (Math.abs(stretch) - 2.5) * 0.05)
+      if (Math.sign(score) === Math.sign(stretch)) score = adjustMagnitude(score, -Math.min(0.1, (Math.abs(stretch) - 2.5) * 0.05))
       reasons.push(`Overextended ${Math.abs(stretch).toFixed(1)} ATR from EMA21 — chase risk`) 
     }
   }
@@ -413,26 +405,16 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   const confidence = Math.min(95, Math.round(Math.abs(scorePct) * 1.18))
   const direction: 'call' | 'put' = scorePct > 0 ? 'call' : 'put'
 
-  // payout-aware edge check: estimated win probability must beat breakeven.
-  // v9: the estimate is BLENDED with the asset's realised bot win-rate once a
-  // meaningful sample exists (≥12 trades, weight capped at 0.5 scaling with
-  // sample size) — theoretical confluence that live results disprove stops
-  // passing the edge gate.
-  let estWinProb = 50 + confidence * 0.32 // calibrated estimate (0.32 scaling is conservative)
-  if (opts.assetWinRate && opts.assetWinRate.trades >= 12) {
-    const w = Math.min(0.5, 0.3 + opts.assetWinRate.trades / 200) // 0.36..0.5
-    estWinProb = estWinProb * (1 - w) + opts.assetWinRate.wr * w
-  }
-  const breakeven = 100 / (100 + payout) * 100
-  const edge = estWinProb - breakeven
+  // Confluence only. No inferred payout edge.
 
   let signal: Signal | null = null
-  if (confidence >= opts.minConfidence && edge > 0 && !blocked) {
-    const now = Date.now()
+  const nextBoundary = (candles[i].time + 60) * 1000
+  const now = opts.asOfMs ?? Date.now()
+  if (now < nextBoundary + Math.min(60, opts.expirySeconds)*1000 &&
+      Number.isFinite(score) && score !== 0 && confidence >= opts.minConfidence && !blocked && [30,60,120,300].includes(opts.expirySeconds)) {
     const period = opts.expirySeconds
-    const nextBoundary = nextCandleOpen(now, period)
     signal = {
-      id: `sig-${Date.now()}-${++signalCounter}`,
+      id: `sig-${now}-${++signalCounter}`,
       asset,
       direction,
       confidence,
@@ -484,21 +466,28 @@ function zeroComponents(): SignalComponents {
 
 /** Aggregate M1 candles into higher-timeframe candles (factor minutes). */
 export function aggregateCandles(candles: Candle[], factor: number): Candle[] {
-  if (factor <= 1) return candles
-  const bucketSec = factor * 60
+  if (!Number.isSafeInteger(factor) || factor < 1 || !validSeries(candles)) return []
   const out: Candle[] = []
-  let cur: Candle | null = null
-  for (const c of candles) {
-    const bucket = Math.floor(c.time / bucketSec) * bucketSec
-    if (!cur || cur.time !== bucket) {
-      if (cur) out.push(cur)
-      cur = { time: bucket, open: c.open, high: c.high, low: c.low, close: c.close }
-    } else {
-      if (c.high > cur.high) cur.high = c.high
-      if (c.low < cur.low) cur.low = c.low
-      cur.close = c.close
-    }
+  for (let i = 0; i + factor <= candles.length; i++) {
+    const first = candles[i]
+    if (first.time % (factor * 60)) continue
+    const bucket = candles.slice(i, i + factor)
+    out.push({time:first.time, open:first.open, close:bucket[factor-1].close,
+      high:Math.max(...bucket.map(c=>c.high)), low:Math.min(...bucket.map(c=>c.low))})
+    i += factor - 1
   }
-  if (cur) out.push(cur)
   return out
+}
+
+export function adjustMagnitude(score: number, delta: number) {
+  return Math.sign(score) * clamp(Math.abs(score) + delta, 0, 1)
+}
+
+export function validSeries(bars: Candle[], asOf = Date.now()) {
+  // Array.every skips holes. Reject sparse series before indexed reads.
+  if (bars.findIndex(c => !c) !== -1) return false
+  return bars.every((c,i) => !!c && Number.isSafeInteger(c.time) && c.time >= 0 && c.time % 60 === 0 &&
+    (c.time + 60)*1000 <= asOf && (!i || c.time === bars[i-1].time + 60) &&
+    [c.open,c.high,c.low,c.close].every(v=>Number.isFinite(v) && v > 0) &&
+    c.high >= Math.max(c.open,c.close) && c.low <= Math.min(c.open,c.close))
 }

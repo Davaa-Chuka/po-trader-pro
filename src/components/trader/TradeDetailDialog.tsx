@@ -55,7 +55,7 @@ export function TradeDetailDialog({ trade, open, onOpenChange }: {
           signalCache = { at: Date.now(), rows: (d?.signals ?? []) as ApiSignal[] }
           return signalCache.rows
         })
-      : Promise.resolve(signalCache.rows)
+      : Promise.resolve(signalCache?.rows ?? [])
     load.then(rows => {
       let best: ApiSignal | null = null
       let bestGap = Number.POSITIVE_INFINITY
@@ -154,7 +154,7 @@ export function TradeDetailDialog({ trade, open, onOpenChange }: {
                 'text-xl font-extrabold tabular-nums',
                 win ? 'text-emerald-400' : loss ? 'text-red-400' : 'text-amber-300'
               )}>
-                {trade.status === 'open' ? 'IN FLIGHT' : trade.status.toUpperCase()}
+                {trade.lifecycle === 'UNKNOWN' ? 'UNRESOLVED' : trade.lifecycle === 'REQUESTED' ? 'PENDING SAVE' : trade.status === 'open' ? 'IN FLIGHT' : trade.status.toUpperCase()}
               </div>
               {trade.status !== 'open' && (
                 <div className="text-[10px] text-zinc-600">
@@ -177,7 +177,7 @@ export function TradeDetailDialog({ trade, open, onOpenChange }: {
           </div>
 
           {/* ── open trade countdown ── */}
-          {trade.status === 'open' && (
+          {trade.status === 'open' && trade.lifecycle!=='UNKNOWN' && trade.lifecycle!=='REQUESTED' && (
             <div className="rounded-xl border border-amber-900/50 bg-amber-950/20 px-4 py-3">
               <div className="mb-1.5 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-amber-300/90">
                 <span className="flex items-center gap-1"><Timer className="h-3 w-3" /> time to expiry</span>
@@ -221,7 +221,7 @@ export function TradeDetailDialog({ trade, open, onOpenChange }: {
                 )} />
               </div>
               <div className="text-center">
-                <div className="text-[9px] uppercase text-zinc-600">{trade.status === 'open' ? 'now →' : 'exit'}</div>
+                <div className="text-[9px] uppercase text-zinc-600">{trade.lifecycle==='UNKNOWN'?'No verified exit':trade.status === 'open' ? 'now →' : 'exit'}</div>
                 <div className="text-sm font-bold tabular-nums text-zinc-200">
                   {trade.closePrice != null ? trade.closePrice.toFixed(digits) : '—'}
                 </div>

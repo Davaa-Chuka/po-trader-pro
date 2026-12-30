@@ -7,6 +7,7 @@ import { Input } from '@/components/ui/input'
 import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTrader } from './store'
+import { activeSignalMatchesFeed,liveQuoteAllowsSignal } from '@/lib/signal-provenance'
 import { TrendingUp, TrendingDown, Radar, Search, MoonStar } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -68,7 +69,7 @@ function Sparkline({ asset, className }: { asset: string; className?: string }) 
 }
 
 export function MarketWatch() {
-  const { assets, prices, chartAsset, setChartAsset, config, updateConfig, signals, mode } = useTrader()
+  const { assets, prices, chartAsset, setChartAsset, config, updateConfig, signals, mode, accountType, socketConnected,poConnection,priceTimes } = useTrader()
   const [category, setCategory] = useState('otc')
   const [query, setQuery] = useState('')
 
@@ -85,9 +86,9 @@ export function MarketWatch() {
   useEffect(() => {
     pushSpark(prices)
   }, [prices])
-  const [, forceRender] = useState(0)
+  const [now,setNow] = useState(0)
   useEffect(() => {
-    const t = setInterval(() => forceRender(v => v + 1), 1000)
+    const t = setInterval(() => setNow(Date.now()), 250)
     return () => clearInterval(t)
   }, [])
 
@@ -118,10 +119,10 @@ export function MarketWatch() {
     const m = new Map<string, 'call' | 'put' | null>()
     for (let i = signals.length - 1; i >= 0; i--) {
       const s = signals[i]
-      if (!m.has(s.asset)) m.set(s.asset, s.confidence >= (config?.minConfidence ?? 70) ? s.direction : null)
+      if (socketConnected && liveQuoteAllowsSignal(mode,poConnection.phase,priceTimes[s.asset],now) && activeSignalMatchesFeed(s,mode,accountType,now) && !m.has(s.asset)) m.set(s.asset, s.confidence >= (config?.minConfidence ?? 70) ? s.direction : null)
     }
     return m
-  }, [signals, config?.minConfidence])
+  }, [signals, config?.minConfidence, socketConnected, mode, accountType, now,poConnection.phase,priceTimes])
 
   const toggleScan = (asset: string) => {
     const next = selected.includes(asset)

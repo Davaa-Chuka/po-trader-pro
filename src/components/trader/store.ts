@@ -5,6 +5,9 @@
 import { create } from 'zustand'
 import { io, type Socket } from 'socket.io-client'
 import { toast } from 'sonner'
+import { parseLedgerStatus, ledgerAllowsOrders, ledgerCanVoid, type LedgerStatus } from '@/lib/ledger-ui'
+import { activeSignalMatchesFeed, liveQuoteAllowsSignal, type SignalIdentity } from '@/lib/signal-provenance'
+import { simulationOrdersEnabled, simulationSignalEntryAllowed } from '@/lib/web-simulation-guard'
 
 export interface Candle { time: number; open: number; high: number; low: number; close: number }
 export interface AssetInfo {
@@ -16,6 +19,7 @@ export interface SignalComponents {
 }
 export interface Signal {
   id: string; asset: string; direction: 'call' | 'put'; confidence: number
+  provenance?: SignalIdentity
   expirySeconds: number; createdAt: number; entryAt: number; expiresAt: number
   price: number; payout: number; components: SignalComponents
   regime: 'trending' | 'ranging'; reasons: string[]; acted: boolean
@@ -24,6 +28,7 @@ export interface TradeRecord {
   id: string; asset: string; direction: 'call' | 'put'; amount: number; payout: number
   expirySeconds: number; openPrice: number; closePrice?: number; openTime: number
   closeTime?: number; status: 'open' | 'win' | 'loss' | 'draw'; profit: number
+  market?: 'simulation' | 'live' | 'deriv'; lifecycle?: 'REQUESTED' | 'ACKED' | 'OPEN' | 'SETTLED' | 'REJECTED' | 'UNKNOWN'; resolution?: string
   confidence: number; isDemo: boolean; requestId: string; source: 'bot' | 'manual'
   signal?: { components: SignalComponents; reasons: string[]; regime: 'trending' | 'ranging' }
 }
@@ -80,6 +85,7 @@ interface TraderState {
   socketConnected: boolean
   mode: 'disconnected' | 'live' | 'simulation' | 'deriv'
   authenticated: boolean
+  poConnection: {phase:'idle'|'connecting'|'authenticated'|'reconnecting'|'error';error:string|null}
   deriv: DerivState
   accountType: 'demo' | 'real'
   balance: number
@@ -93,13 +99,15 @@ interface TraderState {
   forming: Candle | null
   candleTotal: number
   prices: Record<string, number>
+  priceTimes: Record<string, number>
   priceDirs: Record<string, 1 | -1>
   movers: MoverInfo[]
   signals: Signal[]
+  ledger: LedgerStatus | null
   trades: TradeRecord[]
   stats: {
     totalTrades: number; wins: number; losses: number; winRate: number; profit: number
-    openTrades: number; bot: { wins: number; losses: number; draws: number; profit: number; trades: number }
+    openTrades: number; bot: { wins: number; losses: number; draws: number; profit: number; trades: number; sessionStart?: number }
     daily?: { pnl: number; stopLoss: number; profitTarget: number; limitHit: 'loss' | 'target' | null }
   } | null
   logs: { ts: number; msg: string }[]
@@ -121,20 +129,24 @@ interface TraderState {
   disconnectPo: () => void
   setAccount: (a: 'demo' | 'real') => void
   setChartAsset: (a: string) => void
-  updateConfig: (p: Partial<BotConfig>) => void
+  updateConfig: (p: Partial<BotConfig>) => Promise<boolean>
   startBot: () => void
   stopBot: () => void
   manualTrade: (direction: 'call' | 'put', amount: number, expiry: number) => void
   runBacktest: (p: { asset?: string; minConfidence?: number; expirySeconds?: number }) => void
   runAnalysis: (payload: Record<string, unknown>) => void
   refreshNews: () => void
+  retryLedger: () => Promise<boolean>
+  voidUnknown: (id:string) => Promise<boolean>
+  scanNow: () => Promise<'CALL' | 'PUT' | 'WAIT' | 'ERROR'>
   takeSignal: (id: string) => void
-  saveTelegram: (p: Partial<TelegramConfig>) => void
+  saveTelegram: (p: Partial<TelegramConfig>) => Promise<boolean>
   testTelegram: () => void
   setPrefs: (p: Partial<{ sound: boolean; notifications: boolean }>) => void
 }
 
 let priceBuffer: Record<string, number> = {}
+let priceTimeBuffer: Record<string,number>={}
 let priceDirsBuffer: Record<string, 1 | -1> = {}
 let lastPrices: Record<string, number> = {}
 let priceFlusher: ReturnType<typeof setInterval> | null = null
@@ -147,6 +159,7 @@ export const useTrader = create<TraderState>((set, get) => ({
   socketConnected: false,
   mode: 'disconnected',
   authenticated: false,
+  poConnection:{phase:'idle',error:null},
   deriv: { connected: false, authorized: false, streaming: false, loginid: null, isVirtual: true, currency: 'USD', appId: '1089', symbolsAvailable: 0, symbolsTotal: 62 },
   accountType: 'demo',
   balance: 0,
@@ -160,9 +173,11 @@ export const useTrader = create<TraderState>((set, get) => ({
   forming: null,
   candleTotal: 0,
   prices: {},
+  priceTimes:{},
   priceDirs: {},
   movers: [],
   signals: [],
+  ledger: null,
   trades: [],
   stats: null,
   logs: [],
@@ -224,14 +239,21 @@ export const useTrader = create<TraderState>((set, get) => ({
     set({ socket })
 
     socket.on('connect', () => set({ socketConnected: true, connectError: null }))
-    socket.on('disconnect', () => set({ socketConnected: false }))
+    socket.on('disconnect', () => set({ socketConnected: false, ledger:null }))
     socket.on('connect_error', () => {
-      set({ socketConnected: false, connectError: 'Trading engine unreachable — retrying…' })
+      set({ socketConnected: false, ledger:null, connectError: 'Trading engine unreachable — retrying…' })
     })
 
     socket.on('state', (s: any) => {
+      const switched = get().mode !== s.mode || get().accountType !== s.accountType
+      if (switched) {
+        priceBuffer = {}; priceTimeBuffer={}; priceDirsBuffer = {}; lastPrices = {}
+        set({ signals: [], candles: [], forming: null, candleTotal: 0, prices: {}, priceTimes:{}, priceDirs: {}, lastScan: null })
+      }
       set({
         mode: s.mode, authenticated: s.authenticated, accountType: s.accountType,
+        poConnection:s.poConnection??get().poConnection,
+        ledger: parseLedgerStatus(s.ledger),
         botRunning: s.botRunning, config: s.config ?? get().config,
         deriv: s.deriv ? {
           connected: !!s.deriv.connected,
@@ -263,11 +285,6 @@ export const useTrader = create<TraderState>((set, get) => ({
         set({ chartAsset: next, candles: [], forming: null })
         socket.emit('subscribe', { asset: next })
       }
-      const cfg = get().config
-      if ((!cfg?.selectedAssets || !cfg.selectedAssets.length) && list.length) {
-        const pre = list.filter(a => a.category === 'otc' && a.open).slice(0, 6).map(a => a.asset)
-        if (pre.length) socket.emit('config:update', { selectedAssets: pre })
-      }
     })
     socket.on('balance', (b: any) => set({
       balance: b.balance ?? 0, accountType: b.accountType ?? 'demo',
@@ -292,7 +309,16 @@ export const useTrader = create<TraderState>((set, get) => ({
         return { candles: [...list.slice(-1900), c.candle] }
       })
     })
-    socket.on('price', (p: { asset: string; price: number }) => {
+    socket.on('po:status',(p:TraderState['poConnection'])=>{
+      if(p&&['idle','connecting','authenticated','reconnecting','error'].includes(p.phase))set({poConnection:p})
+    })
+    socket.on('price', (p: { asset: string; price: number;source?:string;time?:number }) => {
+      if(!p||p.source!==get().mode||typeof p.asset!=='string'||!Number.isFinite(p.price)||p.price<=0||
+        typeof p.time!=='number'||!Number.isFinite(p.time))return
+      const prior=priceTimeBuffer[p.asset]??get().priceTimes[p.asset]
+      if(prior!=null&&p.time<prior)return
+      priceTimeBuffer[p.asset]=p.time
+
       const prev = lastPrices[p.asset]
       if (prev != null && prev !== p.price) {
         priceDirsBuffer[p.asset] = p.price > prev ? 1 : -1
@@ -303,13 +329,13 @@ export const useTrader = create<TraderState>((set, get) => ({
     if (!priceFlusher) {
       priceFlusher = setInterval(() => {
         if (Object.keys(priceBuffer).length) {
-          set({ prices: { ...get().prices, ...priceBuffer }, priceDirs: { ...get().priceDirs, ...priceDirsBuffer } })
-          priceBuffer = {}
+          set({ prices: { ...get().prices, ...priceBuffer }, priceTimes:{...get().priceTimes,...priceTimeBuffer}, priceDirs: { ...get().priceDirs, ...priceDirsBuffer } })
+          priceBuffer = {};priceTimeBuffer={}
           priceDirsBuffer = {}
         }
       }, 250)
     }
-    socket.on('signal', (s: Signal) => set(st => ({ signals: [...st.signals.slice(-80), s] })))
+    socket.on('signal', (s: Signal) => set(st => ({ signals: [...st.signals.filter(x=>x.id!==s.id).slice(-80), s] })))
     socket.on('signals:list', (list: Signal[]) => set({ signals: list }))
     socket.on('trade:opened', (t: TradeRecord) => set(st => {
       const idx = st.trades.findIndex(x => x.id === t.id)
@@ -317,6 +343,8 @@ export const useTrader = create<TraderState>((set, get) => ({
       if (idx >= 0) trades[idx] = t; else trades.push(t)
       return { trades }
     }))
+    socket.on('ledger:status',(value:unknown)=>set({ledger:parseLedgerStatus(value)}))
+    socket.on('trade:updated', (t: TradeRecord)=>set(st=>({trades:st.trades.some(x=>x.id===t.id)?st.trades.map(x=>x.id===t.id?t:x):[...st.trades,t]})))
     socket.on('trade:settled', (t: TradeRecord) => set(st => {
       const idx = st.trades.findIndex(x => x.id === t.id)
       const trades = [...st.trades]
@@ -342,8 +370,11 @@ export const useTrader = create<TraderState>((set, get) => ({
 
   connectLive: (ssid, region) => {
     const { socket } = get()
-    socket?.emit('connect:live', { ssid, region }, (r: any) => {
-      if (r && !r.ok) set({ connectError: r.error ?? 'Connection failed' })
+    set({connectError:null,poConnection:{phase:'connecting',error:null}})
+    if(!socket?.connected){set({poConnection:{phase:'error',error:'Engine offline'}});return}
+    socket.timeout(6500).emit('connect:live', { ssid, region }, (err:unknown,r: any) => {
+      if(err||!r?.ok) set({poConnection:{phase:'error',error:r?.error??'Connection request not confirmed'}})
+
     })
   },
 
@@ -354,7 +385,7 @@ export const useTrader = create<TraderState>((set, get) => ({
     })
   },
 
-  startSim: () => { get().socket?.emit('sim:start', {}) },
+  startSim: () => { get().socket?.timeout(6500).emit('sim:start', {}, (error:unknown,r:any)=>{if(error||!r?.ok)toast.error(r?.error??'Simulation start not confirmed')}) },
   resetSim: () => {
     get().socket?.emit('sim:reset', {}, (r: any) => {
       if (r?.ok) toast.success('Simulated balance reset', { description: 'Demo $10,000 / real $1,000' })
@@ -363,30 +394,72 @@ export const useTrader = create<TraderState>((set, get) => ({
   },
   disconnectPo: () => { get().socket?.emit('disconnect:po', {}) },
 
-  setAccount: (a) => { get().socket?.emit('set:account', { account: a }) },
+  setAccount: (a) => {
+    if (!get().socketConnected) return
+    if (a === 'real') { toast.error('REAL orders are not validated for this release'); return }
+    get().socket?.emit('set:account', { account: a })
+  },
 
   setChartAsset: (a) => {
     set({ chartAsset: a, candles: [], forming: null })
     get().socket?.emit('subscribe', { asset: a })
   },
 
-  updateConfig: (p) => {
-    get().socket?.emit('config:update', p)
+  updateConfig: (p) => new Promise<boolean>(resolve=>{
+    const state=get()
+    if(!state.socket?.connected){toast.error('Engine offline — settings not changed');resolve(false);return}
+    if(p.autoTrade===true&&(state.mode!=='simulation'||state.accountType!=='demo')){
+      toast.error('Auto-trade is available only in local DEMO simulation');resolve(false);return
+    }
+    const mode=state.mode, account=state.accountType
+    state.socket.timeout(6000).emit('config:update',p,(error:unknown,r:any)=>{
+      if(get().mode!==mode||get().accountType!==account){resolve(false);return}
+      if(r?.config)set({config:r.config})
+      if(error||!r?.ok){toast.error('Settings were not confirmed');resolve(false);return}
+      resolve(true)
+    })
+  }),
+
+  startBot: () => {
+    const state = get()
+    if (!state.socketConnected || state.mode === 'disconnected' || !state.config) {
+      toast.error('Connect first — scanner not started'); return
+    }
+    if (!ledgerAllowsOrders(state.ledger) || (state.config.autoTrade && !simulationOrdersEnabled(state))) {
+      toast.error('Scanner unavailable until ledger is ready and mode is valid'); return
+    }
+    state.socket?.timeout(5000).emit('bot:start', {}, (err: Error | null, r: any) => {
+      if (err || !r?.ok) toast.error('Scanner start not confirmed')
+      else toast.success(state.config?.autoTrade ? 'DEMO simulator started' : 'Signal scanner started')
+    })
+  },
+  stopBot: () => {
+    if (!get().socketConnected) { toast.error('Engine offline — stop not confirmed'); return }
+    get().socket?.emit('bot:stop', {})
   },
 
-  startBot: () => { get().socket?.emit('bot:start', {}) },
-  stopBot: () => { get().socket?.emit('bot:stop', {}) },
-
   manualTrade: (direction, amount, expiry) => {
-    get().socket?.emit('trade:manual', {
-      asset: get().chartAsset, direction, amount, expiry,
-    }, () => { /* result arrives via trade:opened / logs */ })
+    const state = get()
+    if (!ledgerAllowsOrders(state.ledger) || !simulationOrdersEnabled(state) || !Number.isFinite(amount) || amount <= 0
+        || ![30, 60, 120, 300].includes(expiry)) {
+      toast.error('Only local DEMO simulation orders are enabled'); return
+    }
+    state.socket?.timeout(5000).emit('trade:manual', {
+      asset: state.chartAsset, direction, amount, expiry,
+    }, (err: Error | null, r: any) => {
+      if (err || !r?.ok) toast.error(r?.error ?? 'Simulation order was not confirmed')
+      else toast.success('Simulation order acknowledged')
+    })
   },
 
   runBacktest: (p) => {
+    if (!get().socketConnected) {
+      set({ backtest: { running: false, result: null, error: 'Engine offline' } }); return
+    }
     set({ backtest: { running: true, result: null, error: null } })
-    get().socket?.emit('backtest:run', p, (r: any) => {
-      if (r?.ok) set({ backtest: { running: false, result: r.result, error: null } })
+    const mode=get().mode,asset=p.asset??get().chartAsset
+    get().socket?.timeout(60000).emit('backtest:run', p, (err: Error | null, r: any) => {
+      if (!err && r?.ok && r.result?.source===mode && r.result?.asset===asset && get().mode===mode) set({ backtest: { running: false, result: r.result, error: null } })
       else set({ backtest: { running: false, result: null, error: r?.error ?? 'Backtest failed' } })
     })
   },
@@ -410,10 +483,54 @@ export const useTrader = create<TraderState>((set, get) => ({
     fetch('/api/news').then(r => r.json()).then((n: any) => set({ news: n })).catch(() => {})
   },
 
+  retryLedger: () => new Promise<boolean>(resolve=>{
+    const socket=get().socket
+    if(!socket?.connected){resolve(false);return}
+    socket.timeout(6000).emit('ledger:retry',{},(error:unknown,value:unknown)=>{
+      const ledger=parseLedgerStatus(value)
+      if(error||!ledger){resolve(false);return}
+      set({ledger})
+      resolve(ledgerAllowsOrders(ledger))
+    })
+  }),
+  voidUnknown: (id) => new Promise<boolean>(resolve=>{
+    const st=get()
+    if(!st.socket?.connected||st.mode!=='simulation'||st.accountType!=='demo'||!ledgerCanVoid(st.ledger,id)){resolve(false);return}
+    st.socket.timeout(6000).emit('sim:voidUnknown',{id,confirm:id},(error:unknown,r:any)=>{
+      resolve(!error&&r?.ok===true)
+    })
+  }),
+
+  scanNow: () => new Promise<'CALL' | 'PUT' | 'WAIT' | 'ERROR'>(resolve => {
+    const state = get()
+    if (!state.socket?.connected || !state.authenticated || !ledgerAllowsOrders(state.ledger) || state.mode === 'disconnected' || !state.chartAsset ||
+       !liveQuoteAllowsSignal(state.mode,state.poConnection.phase,state.priceTimes[state.chartAsset],Date.now())) {
+      resolve('ERROR'); return
+    }
+    const { mode, accountType, chartAsset } = state
+    state.socket.timeout(5000).emit('signal:scan', { asset: chartAsset }, (error: unknown, r: any) => {
+      const latest=get()
+      if (error || !r?.ok || latest.mode!==mode || latest.accountType!==accountType || latest.chartAsset!==chartAsset) {
+        resolve('ERROR'); return
+      }
+      if(r.decision==='WAIT' && r.signal===null) { resolve('WAIT'); return }
+      if((r.decision==='CALL'||r.decision==='PUT') && r.saved===true && r.signal?.asset===chartAsset &&
+         r.signal.direction?.toUpperCase()===r.decision && activeSignalMatchesFeed(r.signal,mode,accountType,Date.now())) {
+        resolve(r.decision); return
+      }
+      resolve('ERROR')
+    })
+  }),
+
   takeSignal: (id) => {
-    const { socket } = get()
-    socket?.emit('signal:take', { id }, (r: any) => {
-      if (r?.ok) {
+    const state = get()
+    const signal = state.signals.find(s => s.id === id)
+    const now = Date.now()
+    if (!ledgerAllowsOrders(state.ledger) || !signal || !activeSignalMatchesFeed(signal,state.mode,state.accountType,now) || !simulationSignalEntryAllowed(state, signal, now)) {
+      toast.error('Simulation entry unavailable or entry time missed'); return
+    }
+    state.socket?.timeout(5000).emit('signal:take', { id }, (err: Error | null, r: any) => {
+      if (!err && r?.ok && r.trade) {
         const t = r.trade as TradeRecord
         toast.success(`Signal taken · ${t.asset} ${t.direction.toUpperCase()}`, {
           description: `$${t.amount} · ${t.expirySeconds}s @ ${t.openPrice} · settles at expiry`,
@@ -424,19 +541,23 @@ export const useTrader = create<TraderState>((set, get) => ({
     })
   },
 
-  saveTelegram: (p) => {
-    get().socket?.emit('tg:config', p, (r: any) => {
-      if (r?.ok) {
+  saveTelegram: (p) => new Promise<boolean>((resolve) => {
+    const socket = get().socket
+    if (!socket?.connected) { resolve(false); return }
+    socket.timeout(5000).emit('tg:config', p, (error: unknown, r: any) => {
+      if (r?.ok && !error) {
         toast.success('Telegram bridge saved', {
           description: p.enabled != null
             ? p.enabled ? 'Remote commands + alerts active' : 'Bridge disabled'
             : 'Configuration updated',
         })
+        resolve(true)
       } else {
-        toast.error(r?.error ?? 'Could not save Telegram config')
+        toast.error(r?.error ?? 'Could not confirm Telegram config save')
+        resolve(false)
       }
     })
-  },
+  }),
 
   testTelegram: () => {
     get().socket?.emit('tg:test', {}, (r: any) => {

@@ -60,11 +60,11 @@ export function rsi(closes: number[], period = 14): number[] {
     gains.push(Math.max(0, d))
     losses.push(Math.max(0, -d))
   }
-  const ag = rma(gains, period)
-  const al = rma(losses, period)
+  const ag = [NaN, ...rma(gains.slice(1), period)]
+  const al = [NaN, ...rma(losses.slice(1), period)]
   return closes.map((_, i) => {
     if (isNaN(ag[i]) || isNaN(al[i])) return NaN
-    if (al[i] === 0) return 100
+    if (al[i] === 0) return ag[i] === 0 ? 50 : 100
     const rs = ag[i] / al[i]
     return 100 - 100 / (1 + rs)
   })
@@ -153,9 +153,12 @@ export function adx(highs: number[], lows: number[], closes: number[], period = 
     plusDM.push(up > down && up > 0 ? up : 0)
     minusDM.push(down > up && down > 0 ? down : 0)
   }
-  const tr = rma(trueRange(highs, lows, closes), period)
-  const pdm = rma(plusDM, period)
-  const mdm = rma(minusDM, period)
+  // Index zero has no previous bar. Seed all three averages on the
+  // same period of actual transitions, then align with the input series.
+  const smooth = (values: number[]) => [NaN, ...rma(values.slice(1), period)]
+  const tr = smooth(trueRange(highs, lows, closes))
+  const pdm = smooth(plusDM)
+  const mdm = smooth(minusDM)
   const plusDI = closes.map((_, i) => (tr[i] > 0 && !isNaN(tr[i]) ? (pdm[i] / tr[i]) * 100 : NaN))
   const minusDI = closes.map((_, i) => (tr[i] > 0 && !isNaN(tr[i]) ? (mdm[i] / tr[i]) * 100 : NaN))
   const dx = closes.map((_, i) => {
@@ -163,7 +166,7 @@ export function adx(highs: number[], lows: number[], closes: number[], period = 
     const sum = plusDI[i] + minusDI[i]
     return sum === 0 ? 0 : (Math.abs(plusDI[i] - minusDI[i]) / sum) * 100
   })
-  const valid = dx.filter(v => !isNaN(v))
+  const valid = dx.slice(period).map(v => Number.isFinite(v) ? v : 0)
   const adxValid = rma(valid, period)
   const offset = dx.length - valid.length
   const adxLine = dx.map((_, i) => (i >= offset ? adxValid[i - offset] : NaN))
@@ -226,23 +229,18 @@ export function detectPattern(o: number, h: number, l: number, c: number, prevO:
 
 // ─── RSI divergence detection over recent window ────────────────────────────
 export function rsiDivergence(closes: number[], rsiVals: number[], lookback = 30): number {
-  // returns +1 bullish divergence, -1 bearish divergence, 0 none
-  const n = closes.length
-  if (n < lookback + 5) return 0
-  const win: number[] = []
-  for (let i = n - lookback; i < n; i++) win.push(i)
-  // find local extremes of price in window
-  let minI = win[0], maxI = win[0]
-  for (const i of win) {
-    if (closes[i] < closes[minI]) minI = i
-    if (closes[i] > closes[maxI]) maxI = i
+  // The newer pivot needs two closed bars on its right.
+  const lows: number[] = [], highs: number[] = []
+  const end = closes.length - 3
+  for (let i = Math.max(2, closes.length-lookback); i <= end; i++) {
+    if (!Number.isFinite(rsiVals[i])) continue
+    const neighbors = [closes[i-2],closes[i-1],closes[i+1],closes[i+2]]
+    if (closes[i] < Math.min(...neighbors)) lows.push(i)
+    if (closes[i] > Math.max(...neighbors)) highs.push(i)
   }
-  const last = n - 1
-  // Bullish: price makes lower low, RSI makes higher low
-  if (minI < last - 3 && closes[last] <= closes[minI] * 1.0005 && rsiVals[last] > rsiVals[minI] + 2)
-    return 1
-  // Bearish: price makes higher high, RSI makes lower high
-  if (maxI < last - 3 && closes[last] >= closes[maxI] * 0.9995 && rsiVals[last] < rsiVals[maxI] - 2)
-    return -1
+  const [a,b] = lows.slice(-2)
+  const [c,d] = highs.slice(-2)
+  if (lows.length >= 2 && b === end && closes[b] < closes[a] && rsiVals[b] > rsiVals[a]+2) return 1
+  if (highs.length >= 2 && d === end && closes[d] > closes[c] && rsiVals[d] < rsiVals[c]-2) return -1
   return 0
 }

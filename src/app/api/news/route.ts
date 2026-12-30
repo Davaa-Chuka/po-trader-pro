@@ -20,6 +20,12 @@ const QUERIES = [
 ]
 
 export async function GET() {
+  if (process.env.PO_TRADER_EXTERNAL_AI_ENABLED !== '1') {
+    return NextResponse.json({
+      bias: {}, highImpact: false, headlines: [],
+      summary: 'External AI news is disabled', updatedAt: null, cached: false, aiAvailable: false,
+    })
+  }
   if (cache && Date.now() - cache.updatedAt < 15 * 60 * 1000) {
     return NextResponse.json({ ...cache, cached: true })
   }

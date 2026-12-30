@@ -35,6 +35,17 @@ model BotConfig {
 }
 
 model Trade {
+  market String?
+  accountMode String?
+  engineVersion String?
+  lifecycle String?
+  signalId String? @unique
+  quoteAt DateTime?
+  expiresAt DateTime?
+  exitQuoteAt DateTime?
+  resolvedAt DateTime?
+  resolution String?
+
   id            String    @id @default(cuid())
   asset         String
   direction     String
@@ -55,6 +66,14 @@ model Trade {
 }
 
 model Signal {
+  market String?
+  accountMode String?
+  engineVersion String?
+  entryAt DateTime?
+  expiresAt DateTime?
+  candleAt DateTime?
+  price Float?
+
   id            String   @id @default(cuid())
   asset         String
   direction     String
@@ -75,4 +94,9 @@ model Strategy {
   stats       String   @default("{}") // JSON {trades, winRate, profit, asset, testedAt}
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
+}
+
+model DemoCheckpoint {
+  id String @id
+  offset Float
 }

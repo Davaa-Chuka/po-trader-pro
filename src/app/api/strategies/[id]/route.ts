@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { parseStrategy, type Strategy } from '@/lib/strategy-schema'
+import { readStoredStats, statsForSave } from '@/lib/strategy-replay-proof'
 
 export const dynamic = 'force-dynamic'
 
@@ -23,7 +24,7 @@ function rowToStrategy(row: StrategyRow): Strategy | null {
     try {
       const parsed: unknown = JSON.parse(row.stats || '{}')
       if (parsed && typeof parsed === 'object' && Object.keys(parsed as object).length) {
-        stats = parsed as Strategy['stats']
+        stats = readStoredStats(parsed)
       }
     } catch {
       stats = undefined
@@ -38,8 +39,10 @@ function rowToStrategy(row: StrategyRow): Strategy | null {
         ? row.createdAt.toISOString()
         : new Date(row.createdAt).toISOString(),
     }
-    if (stats) strategy.stats = stats
-    return strategy
+    const validated=parseStrategy(strategy)
+    if(!validated.ok)return null
+    if (stats) validated.strategy.stats = stats
+    return validated.strategy
   } catch {
     return null
   }
@@ -52,7 +55,7 @@ export async function PUT(
 ) {
   try {
     const { id } = await params
-    const body = (await req.json().catch(() => null)) as { strategy?: unknown } | null
+    const body = (await req.json().catch(() => null)) as { strategy?: unknown; replay?: unknown } | null
     const parsed = parseStrategy(body?.strategy)
     if (!parsed.ok) {
       return NextResponse.json({ ok: false, errors: parsed.errors }, { status: 400 })
@@ -60,23 +63,28 @@ export async function PUT(
     const s = parsed.strategy
     const now = new Date()
     const rules = JSON.stringify(s.rules)
-    const stats = JSON.stringify(s.stats ?? {})
-    const count = await db.$executeRaw`
-      UPDATE Strategy SET
-        name = ${s.name}, description = ${s.description}, author = ${s.author},
-        rules = ${rules}, stats = ${stats}, updatedAt = ${now}
-      WHERE id = ${id}`
-    if (count === 0) {
-      return NextResponse.json({ ok: false, errors: ['Strategy not found'] }, { status: 404 })
-    }
-    const rows = await db.$queryRaw<StrategyRow[]>`
-      SELECT id, name, description, author, rules, stats, createdAt
-      FROM Strategy WHERE id = ${id}`
-    const strategy = rows.length ? rowToStrategy(rows[0]) : null
-    if (!strategy) {
-      return NextResponse.json({ ok: false, errors: ['Failed to persist strategy'] }, { status: 500 })
-    }
-    return NextResponse.json({ ok: true, strategy })
+    return await db.$transaction(async tx=>{
+      const previous=await tx.$queryRaw<{rules:string;stats:string|null}[]>`SELECT rules, stats FROM Strategy WHERE id = ${id}`
+      let stats:string
+      try{stats=JSON.stringify(statsForSave(s,body?.replay,previous[0])??{})}
+      catch(e){return NextResponse.json({ok:false,errors:[e instanceof Error?e.message:'Replay invalid']},{status:400})}
+      const count = await tx.$executeRaw`
+        UPDATE Strategy SET
+          name = ${s.name}, description = ${s.description}, author = ${s.author},
+          rules = ${rules}, stats = ${stats}, updatedAt = ${now}
+        WHERE id = ${id}`
+      if (count === 0) {
+        return NextResponse.json({ ok: false, errors: ['Strategy not found'] }, { status: 404 })
+      }
+      const rows = await tx.$queryRaw<StrategyRow[]>`
+        SELECT id, name, description, author, rules, stats, createdAt
+        FROM Strategy WHERE id = ${id}`
+      const strategy = rows.length ? rowToStrategy(rows[0]) : null
+      if (!strategy) {
+        return NextResponse.json({ ok: false, errors: ['Failed to persist strategy'] }, { status: 500 })
+      }
+      return NextResponse.json({ ok: true, strategy })
+    })
   } catch (e) {
     console.error('[api/strategies] update failed:', e)
     return NextResponse.json({ ok: false, errors: ['Could not update strategy'] }, { status: 500 })

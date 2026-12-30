@@ -4,7 +4,7 @@
 // streaks — used to validate strategy accuracy per asset.
 
 import type { Candle } from './types'
-import { analyze } from './signal-engine'
+import { analyze, validSeries } from './signal-engine'
 
 export interface BacktestTrade {
   index: number
@@ -42,7 +42,11 @@ export function backtest(
   payout: number,
   opts: { minConfidence: number; expirySeconds: number; warmup?: number; useHtf?: boolean }
 ): BacktestResult {
-  const warmup = opts.warmup ?? 120
+  if (![60,120,300].includes(opts.expirySeconds)) throw new Error('M1 replay supports 60, 120 or 300 seconds only')
+  if (!validSeries(candles)) throw new Error('Expected contiguous closed M1 candles with valid OHLC')
+  if (!Number.isFinite(payout) || payout <= 0 || payout > 100) throw new Error('Invalid replay payout assumption')
+  const horizon = opts.expirySeconds / 60
+  const warmup = Math.max(60, opts.warmup ?? 120)
   const trades: BacktestTrade[] = []
   let equity = 0
   const curve: number[] = []
@@ -51,10 +55,11 @@ export function backtest(
   let winStreak = 0, lossStreak = 0, maxWin = 0, maxLoss = 0
   const amount = 1
 
-  // iterate over closed candles; entry at candle i+1 open, settle at candle i+1 close
-  for (let i = warmup; i < candles.length - 1; i++) {
+  // Decision on i, entry at i+1 open, exit at i+horizon close.
+  for (let i = warmup - 1; i + horizon < candles.length; i++) {
     const window = candles.slice(0, i + 1)
     const { signal } = analyze(window, asset, payout, {
+      asOfMs: candles[i+1].time*1000,
       minConfidence: opts.minConfidence,
       expirySeconds: opts.expirySeconds,
       useHtf: opts.useHtf,
@@ -62,7 +67,7 @@ export function backtest(
     if (!signal) continue
     const entryCandle = candles[i + 1]
     const openPrice = entryCandle.open
-    const closePrice = entryCandle.close
+    const closePrice = candles[i+horizon].close
     let result: 'win' | 'loss' | 'draw'
     if (closePrice === openPrice) result = 'draw'
     else if (signal.direction === 'call') result = closePrice > openPrice ? 'win' : 'loss'
@@ -95,16 +100,18 @@ export function backtest(
 
   // confidence bins for accuracy analysis
   const bins = [
+    { range: '0-59', lo: 0, hi: 59 }, { range: '60-64', lo: 60, hi: 64 }, { range: '65-69', lo: 65, hi: 69 },
     { range: '70-74', lo: 70, hi: 74 }, { range: '75-79', lo: 75, hi: 79 },
     { range: '80-84', lo: 80, hi: 84 }, { range: '85-89', lo: 85, hi: 89 },
     { range: '90+', lo: 90, hi: 100 },
   ].map(b => {
-    const t = trades.filter(x => x.confidence >= b.lo && x.confidence <= b.hi && x.result !== 'draw')
+    const t = trades.filter(x => x.confidence >= b.lo && x.confidence <= b.hi)
     const w = t.filter(x => x.result === 'win').length
-    return { range: b.range, trades: t.length, wins: w, winRate: t.length ? Math.round((w / t.length) * 1000) / 10 : 0 }
+    const decided = t.filter(x=>x.result !== 'draw').length
+    return { range: b.range, trades: t.length, wins: w, decided, winRate: decided ? Math.round((w / decided) * 1000) / 10 : 0 }
   })
 
-  const bestBin = bins.filter(b => b.trades >= 5).sort((a, b) => b.winRate - a.winRate)[0] || null
+  const bestBin = bins.filter(b => b.decided >= 5).sort((a, b) => b.winRate - a.winRate)[0] || null
 
   return {
     asset,

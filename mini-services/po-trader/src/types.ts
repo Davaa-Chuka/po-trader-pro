@@ -38,7 +38,8 @@ export interface Signal {
   id: string
   asset: string
   direction: 'call' | 'put'
-  confidence: number // 0-100
+  confidence: number // heuristic confluence score, not a probability
+  provenance?: { source: string; mode: string; version: string; expirySeconds: number; payoutVerified: boolean }
   expirySeconds: number
   createdAt: number // ms
   entryAt: number // ms — recommended entry (candle open)
@@ -52,7 +53,16 @@ export interface Signal {
 }
 
 export interface TradeRecord {
+  engineVersion?: string
+  accountMode?: string
+  signalId?: string | null
+  quoteAt?: number
+  expiresAt?: number
+  exitQuoteAt?: number
+  resolution?: string
   id: string
+  market?: 'simulation' | 'live' | 'deriv'
+  lifecycle?: 'REQUESTED' | 'ACKED' | 'OPEN' | 'SETTLED' | 'REJECTED' | 'UNKNOWN'
   asset: string
   direction: 'call' | 'put'
   amount: number
@@ -130,6 +140,7 @@ export interface AdaptiveInfo {
 }
 
 export interface ServiceStatus {
+  chartAsset?: string
   mode: 'disconnected' | 'live' | 'simulation' | 'deriv'
   authenticated: boolean
   accountType: 'demo' | 'real'
@@ -152,4 +163,17 @@ export interface ServiceStatus {
     symbolsAvailable: number
     symbolsTotal: number
   }
+}
+
+export const RECEIPT_VERSION = 'core02-m1'
+export const DEMO_LEDGER = { market: 'simulation', accountMode: 'demo', engineVersion: RECEIPT_VERSION } as const
+export function signalReceiptId(market:string, mode:string, asset:string, entry:number, expiry:number) {
+  return [RECEIPT_VERSION,market,mode,asset,entry,expiry].join(':')
+}
+
+// SQLite/Prisma Float round trips can differ by a few units in the last place.
+export function sameReceiptValue(a:unknown,b:unknown) {
+  if (typeof a==='number' && typeof b==='number')
+    return a===b || Math.abs(a-b)<=8*Number.EPSILON*Math.max(Math.abs(a),Math.abs(b))
+  return a?.valueOf()===b?.valueOf()
 }

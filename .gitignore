@@ -58,3 +58,14 @@ worklog.md
 # agent build artifacts (development process docs)
 agent-ctx/
 upload/
+
+# Private runtime persistence (SQLite sidecars + durable receipt journal)
+*.db-wal
+*.db-shm
+*.sqlite-wal
+*.sqlite-shm
+*.receipts.json
+*.receipts.json.*.tmp
+mini-services/po-trader/tg-config.json.*.tmp
+.env.*
+!.env.example

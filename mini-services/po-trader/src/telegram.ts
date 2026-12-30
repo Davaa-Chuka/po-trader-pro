@@ -7,7 +7,8 @@
 // Rate-limit safe: queued sends with ≥1.2s spacing, single poll loop.
 
 import type { Signal, TradeRecord } from './types'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, renameSync, unlinkSync, chmodSync } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -72,6 +73,22 @@ export class TelegramBridge {
   private flushing = false
   private offset = 0
   private booted = false
+  private generation = 0
+
+  private configPath: string
+  constructor(configPath = CFG_PATH) { this.configPath = configPath }
+
+  private persist(config: TelegramConfig): boolean {
+    const temp = this.configPath + '.' + randomUUID() + '.tmp'
+    try {
+      writeFileSync(temp, JSON.stringify(config, null, 2), { mode: 0o600, flag: 'wx' })
+      renameSync(temp, this.configPath)
+      return true
+    } catch {
+      try { unlinkSync(temp) } catch { /* temporary file may not exist */ }
+      return false
+    }
+  }
 
   /** Wire the engine host + load persisted config. Called once at boot. */
   boot(host: TelegramHost) {
@@ -79,17 +96,31 @@ export class TelegramBridge {
     this.booted = true
     this.host = host
     try {
-      const raw = readFileSync(CFG_PATH, 'utf8')
+      const raw = readFileSync(this.configPath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<TelegramConfig>
-      this.cfg = { ...DEFAULT_TG_CONFIG, ...parsed }
+      if (parsed && typeof parsed === 'object') {
+        const next = { ...DEFAULT_TG_CONFIG, ...parsed }
+        // Legacy group or auto-adopted IDs must not authorize remote commands.
+        if (!validPair(next.token, next.chatId)) next.enabled = false
+        chmodSync(this.configPath, 0o600)
+        this.cfg = next
+      }
     } catch { /* first run — defaults */ }
-    this.status.configured = !!(this.cfg.token && this.cfg.chatId)
+    this.status.configured = validPair(this.cfg.token, this.cfg.chatId)
     if (this.cfg.enabled && this.status.configured) this.startPolling()
   }
 
-  config(): TelegramConfig { return { ...this.cfg } }
+  config(): TelegramConfig {
+    // Direct internal access remains available to the log-redactor. JSON and
+    // object spread cannot accidentally expose either credential to clients.
+    const { token, chatId, ...publicFields } = this.cfg
+    return Object.defineProperties(publicFields, {
+      token: { value: token, enumerable: false },
+      chatId: { value: chatId, enumerable: false },
+    }) as TelegramConfig
+  }
   info(): TelegramStatus & { config: TelegramConfig } {
-    return { ...this.status, config: this.config() }
+    return { ...this.status, config: { ...this.config(), token: '', chatId: '' } }
   }
 
   /** Update config (partial), persist, and (re)start/stop polling as needed. */
@@ -101,17 +132,24 @@ export class TelegramBridge {
     if (typeof patch.notifySignals === 'boolean') next.notifySignals = patch.notifySignals
     if (typeof patch.notifyTrades === 'boolean') next.notifyTrades = patch.notifyTrades
     if (typeof patch.notifyStatus === 'boolean') next.notifyStatus = patch.notifyStatus
-    if (typeof patch.minConfidence === 'number') next.minConfidence = Math.max(50, Math.min(95, Math.round(patch.minConfidence)))
-    if (next.enabled && !(next.token && next.chatId)) {
-      return { ok: false, error: 'Token and chat ID are required to enable the bridge' }
+    if (typeof patch.minConfidence === 'number' && Number.isFinite(patch.minConfidence)) next.minConfidence = Math.max(50, Math.min(95, Math.round(patch.minConfidence)))
+    if ((next.token && !validToken(next.token)) || (next.chatId && !validChatId(next.chatId))) {
+      return { ok: false, error: 'Use a valid bot token and explicit private chat ID' }
+    }
+    if (next.enabled && !validPair(next.token, next.chatId)) {
+      return { ok: false, error: 'Token and private chat ID are required to enable the bridge' }
+    }
+    if (!this.persist(next)) return { ok: false, error: 'Telegram settings could not be saved' }
+    const identityChanged = next.token !== this.cfg.token || next.chatId !== this.cfg.chatId
+    if (identityChanged || !next.enabled) {
+      this.stopPolling()
+      this.queue = []
+      if (identityChanged) { this.offset = 0; this.status.botUsername = null }
     }
     this.cfg = next
-    this.status.configured = !!(next.token && next.chatId)
-    try { writeFileSync(CFG_PATH, JSON.stringify(this.cfg, null, 2)) } catch { /* best-effort */ }
-
+    this.status.configured = validPair(next.token, next.chatId)
     const wantPolling = next.enabled && this.status.configured
     if (wantPolling && !this.status.polling) this.startPolling()
-    else if (!wantPolling && this.status.polling) this.stopPolling()
 
     this.notifyStatusChanged()
     if (this.host) this.host.log(`✈️ Telegram bridge ${next.enabled ? 'ENABLED' : 'disabled'}${next.enabled ? ` — alerts ≥${next.minConfidence}%` : ''}`)
@@ -120,10 +158,10 @@ export class TelegramBridge {
 
   /** Send a test message (from the UI "Test" button). */
   async test(): Promise<{ ok: boolean; error?: string }> {
-    if (!(this.cfg.token && this.cfg.chatId)) return { ok: false, error: 'Set token and chat ID first' }
+    if (!validPair(this.cfg.token, this.cfg.chatId)) return { ok: false, error: 'Set token and private chat ID first' }
     const ok = await this.rawSend(
       '✈️ <b>PO Trader Pro</b> — bridge test OK\n'
-      + `Engine reachable · alerts ≥${this.cfg.minConfidence}% confidence\n`
+      + `Engine reachable · strength score ≥${this.cfg.minConfidence}/100\n`
       + `Commands: /help /status /start /stop /balance /signals /trades`
     )
     return ok ? { ok: true } : { ok: false, error: this.status.lastError ?? 'send failed' }
@@ -153,7 +191,7 @@ export class TelegramBridge {
   }
 
   notifyTradeSettled(trade: TradeRecord) {
-    if (!this.ready() || !this.cfg.notifyTrades) return
+    if (!this.ready() || !this.cfg.notifyTrades || !['win', 'loss', 'draw'].includes(trade.status)) return
     const icon = trade.status === 'win' ? '✅ WIN' : trade.status === 'loss' ? '❌ LOSS' : '➖ DRAW'
     const pl = `${trade.profit >= 0 ? '+' : ''}$${trade.profit.toFixed(2)}`
     const move = trade.closePrice != null
@@ -168,7 +206,7 @@ export class TelegramBridge {
   notifyBotStatus(running: boolean, reason?: string) {
     if (!this.ready() || !this.cfg.notifyStatus) return
     if (running) {
-      this.send('🤖 <b>Auto-trade bot STARTED</b> — entries live')
+      this.send('🤖 <b>Auto-trade bot STARTED</b> — scanner active')
     } else {
       this.send(`🛑 <b>Auto-trade bot STOPPED</b>${reason ? `\n${reason}` : ''}`)
     }
@@ -182,13 +220,15 @@ export class TelegramBridge {
     this.status.startedAt = Date.now()
     this.status.lastError = null
     this.notifyStatusChanged()
-    void this.pollLoop()
-    void this.fetchMe()
+    const generation = ++this.generation
+    void this.pollLoop(generation)
+    void this.fetchMe(generation)
     this.host?.log(`✈️ Telegram bridge connected — remote commands active`)
   }
 
   private stopPolling() {
     this.status.polling = false
+    ++this.generation
     this.pollAbort?.abort()
     this.pollAbort = null
     this.notifyStatusChanged()
@@ -198,18 +238,18 @@ export class TelegramBridge {
     return this.cfg.enabled && !!(this.cfg.token && this.cfg.chatId) && this.status.polling
   }
 
-  private async fetchMe() {
+  private async fetchMe(generation: number) {
     try {
       const res = await this.tgCall('getMe', {})
-      if (res?.ok && res.result?.username) {
+      if (generation === this.generation && res?.ok && res.result?.username) {
         this.status.botUsername = String(res.result.username)
         this.notifyStatusChanged()
       }
     } catch { /* username is cosmetic */ }
   }
 
-  private async pollLoop() {
-    while (this.status.polling) {
+  private async pollLoop(generation: number) {
+    while (this.status.polling && generation === this.generation) {
       try {
         this.pollAbort = new AbortController()
         const res = await this.tgCall('getUpdates', {
@@ -217,6 +257,7 @@ export class TelegramBridge {
           offset: this.offset,
           allowed_updates: JSON.stringify(['message']),
         }, this.pollAbort.signal)
+        if (generation !== this.generation) break
         if (res?.ok && Array.isArray(res.result)) {
           for (const upd of res.result as any[]) {
             const id = Number(upd.update_id)
@@ -228,8 +269,8 @@ export class TelegramBridge {
         }
         if (this.status.lastError) { this.status.lastError = null; this.notifyStatusChanged() }
       } catch (e: unknown) {
-        if (!this.status.polling) break // aborted by stopPolling
-        this.status.lastError = String((e as Error)?.message ?? e).slice(0, 140)
+        if (!this.status.polling || generation !== this.generation) break // aborted by stopPolling
+        this.status.lastError = 'Telegram polling failed'
         this.notifyStatusChanged()
         await sleep(5000)
       }
@@ -239,17 +280,9 @@ export class TelegramBridge {
   private onMessage(msg: any) {
     const chatId = String(msg?.chat?.id ?? '')
     if (!chatId) return
-    // auto-adopt chat ID: first message to a configured bot fills it in
-    if (!this.cfg.chatId && this.cfg.token) {
-      this.cfg.chatId = chatId
-      this.status.configured = true
-      try { writeFileSync(CFG_PATH, JSON.stringify(this.cfg, null, 2)) } catch { /* best-effort */ }
-      this.notifyStatusChanged()
-      this.host?.log(`✈️ Telegram chat ID auto-detected (${chatId}) — bridge armed`)
-      this.send('✈️ <b>PO Trader Pro</b> — chat linked. Send /help for commands.')
-      return
-    }
-    if (chatId !== this.cfg.chatId) return // ignore strangers
+    // Only explicitly configured private owner chat, never group or auto-adopt.
+    if (!this.ready() || msg?.chat?.type !== 'private' || chatId !== this.cfg.chatId ||
+        String(msg?.from?.id ?? '') !== chatId || msg?.from?.is_bot) return
 
     const text = String(msg.text ?? '').trim()
     if (!text.startsWith('/')) return
@@ -265,6 +298,8 @@ export class TelegramBridge {
     if (!host) return null
     switch (cmd) {
       case '/start': {
+        const state = host.snapshot()
+        if (state.mode !== 'simulation' || state.accountType !== 'demo') return '⚠️ Remote start requires local simulation'
         const ok = host.startBot()
         return ok
           ? '🤖 <b>Bot STARTED</b> — scanning selected pairs every candle close'
@@ -304,7 +339,7 @@ export class TelegramBridge {
         ).join('\n')
       }
       case '/trades': {
-        const trades = host.latestTrades().filter(t => t.status !== 'open').slice(-5).reverse()
+        const trades = host.latestTrades().filter(t => ['win', 'loss', 'draw'].includes(t.status)).slice(-5).reverse()
         if (!trades.length) return 'No settled trades yet.'
         return '<b>Latest trades</b>\n' + trades.map(t =>
           `${t.status === 'win' ? '✅' : t.status === 'loss' ? '❌' : '➖'} <code>${t.asset}</code> ${t.direction.toUpperCase()} ${fmtSigned(t.profit)}$`
@@ -341,33 +376,35 @@ export class TelegramBridge {
     this.flushing = true
     while (this.queue.length) {
       const text = this.queue.shift()!
-      await this.rawSend(text)
+      try { await this.rawSend(text) } catch { this.status.lastError = 'Telegram message failed'; this.notifyStatusChanged() }
       await sleep(SEND_GAP_MS)
     }
     this.flushing = false
   }
 
   private async rawSend(text: string): Promise<boolean> {
-    if (!(this.cfg.token && this.cfg.chatId)) return false
+    if (!validPair(this.cfg.token, this.cfg.chatId)) return false
+    const generation = this.generation
     const res = await this.tgCall('sendMessage', {
       chat_id: this.cfg.chatId,
       text,
       parse_mode: 'HTML',
       disable_web_page_preview: true,
     })
+    if (generation !== this.generation) return false
     if (res?.ok) {
       this.status.sentCount++
       this.status.lastMessageAt = Date.now()
       this.notifyStatusChanged()
       return true
     }
-    this.status.lastError = String(res?.description ?? 'sendMessage failed').slice(0, 140)
+    this.status.lastError = 'Telegram message failed'
     this.notifyStatusChanged()
     return false
   }
 
   private async tgCall(method: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<any> {
-    if (!this.cfg.token) return { ok: false, description: 'no token' }
+    if (!validToken(this.cfg.token)) return { ok: false, description: 'no token' }
     const res = await fetch(`${API}/bot${this.cfg.token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -380,6 +417,18 @@ export class TelegramBridge {
   private notifyStatusChanged() {
     this.host?.broadcast('tg:status', this.info())
   }
+}
+
+function validToken(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9]{5,20}:[A-Za-z0-9_-]{20,128}$/.test(value)
+}
+
+function validChatId(value: unknown): value is string {
+  return typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value)
+}
+
+function validPair(token: unknown, chatId: unknown): boolean {
+  return validToken(token) && validChatId(chatId)
 }
 
 function fmtTime(ms: number): string {

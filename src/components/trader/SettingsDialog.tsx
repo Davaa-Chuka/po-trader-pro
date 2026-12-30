@@ -136,7 +136,7 @@ export function SettingsDialog() {
                 <p><strong>Deriv live market</strong> — free real-time data ({deriv.symbolsTotal} symbols: forex, crypto,
                 commodities, indices + synthetics 24/7). {deriv.authorized
                   ? <>Authorized as <strong>{deriv.loginid}</strong> ({deriv.isVirtual ? 'demo' : 'real'} · {deriv.currency}).</>
-                  : <>Paper trading mode — connect an API token in the Connect dialog to trade a real account.</>}</p>
+                  : <>Data-only mode. Broker orders remain disabled.</>}</p>
               </div>
             )}
 
@@ -165,7 +165,7 @@ export function SettingsDialog() {
               Engine v10 · account {accountType.toUpperCase()} · scan {config?.selectedAssets.length ?? 0} pairs ·
               threshold {config?.minConfidence ?? 65}% · expiry {config?.expirySeconds ?? 60}s.
               Bot engine: 10-factor confluence (EMA/RSI/Stoch/MACD/Bollinger/patterns/S-R/momentum/MTF/HTF)
-              with adaptive per-asset thresholds, news filter and daily risk guard.
+              with the news filter and daily risk guard. Adaptive thresholds remain disabled until calibrated.
             </p>
           </TabsContent>
         </Tabs>

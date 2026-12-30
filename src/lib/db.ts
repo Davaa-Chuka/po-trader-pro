@@ -14,7 +14,7 @@ const globalForPrisma = globalThis as unknown as {
 export const db =
   globalForPrisma.prismaV5 ??
   new PrismaClient({
-    log: ['query'],
+    log: ['error'],
   })
 
 if (process.env.NODE_ENV !== 'production') globalForPrisma.prismaV5 = db

@@ -2,6 +2,7 @@
 // Pure functions — imported by StrategyLab (client). O(n) incremental indicators.
 
 import type { Strategy, StrategyCondition, StrategySide } from './strategy-schema'
+import { validSeries } from '../../mini-services/po-trader/src/signal-engine'
 
 export interface Candle {
   time: number  // unix seconds (M1)
@@ -204,6 +205,7 @@ function evalCond(c: StrategyCondition, ctx: EvalCtx): boolean {
 }
 
 function sideMatch(side: StrategySide, ctx: EvalCtx): boolean {
+  if (!side.all.length && !side.any.length) return false
   if (!side.all.every((c) => evalCond(c, ctx))) return false
   if (side.any.length && !side.any.some((g) => g.every((c) => evalCond(c, ctx)))) return false
   return true
@@ -215,7 +217,7 @@ const round2 = (n: number) => Math.round(n * 100) / 100
 
 /**
  * Replays real M1 candles through the strategy:
- * conditions on closed candle i → entry at OPEN of i+1 → settlement at CLOSE of i+1.
+ * Decision on closed i, enter i+1 open and exit at the specified M1 horizon.
  * CALL wins iff close > open strictly, PUT mirrored, equal close/open = draw (stake back).
  * stake = 1. Win → +payout/100, loss → -1, draw → 0.
  */
@@ -225,11 +227,11 @@ export function backtestStrategy(
   payout = 92,
   asset = '—'
 ): StrategyBacktestResult {
-  const clean = candles.filter(
-    (c) =>
-      c && Number.isFinite(c.time) && Number.isFinite(c.open) && Number.isFinite(c.high) &&
-      Number.isFinite(c.low) && Number.isFinite(c.close) && c.open > 0
-  )
+  if (![60,120,300].includes(strategy.rules.expirySeconds)) throw new Error('M1 replay supports 60, 120 or 300 seconds only')
+  if (!validSeries(candles)) throw new Error('Expected contiguous closed M1 candles with valid OHLC')
+  if (!Number.isFinite(payout) || payout <= 0 || payout > 100) throw new Error('Invalid replay payout assumption')
+  const horizon = strategy.rules.expirySeconds / 60
+  const clean = candles
 
   const ind = strategy.rules.indicators
   const needEma50 = strategy.rules.filters.trendAlign === 'ema50'
@@ -246,7 +248,7 @@ export function backtestStrategy(
   // warmup ~200 candles (or less if history is short, but always ≥ longest indicator)
   let warmup = Math.max(200, maxIndicatorPeriod + 5)
   if (clean.length < warmup + 20) {
-    warmup = Math.max(Math.min(maxIndicatorPeriod + 5, Math.floor(clean.length * 0.5)), 5)
+    warmup = maxIndicatorPeriod + 5
   }
 
   // indicator instances
@@ -274,7 +276,7 @@ export function backtestStrategy(
   let maxWinStreak = 0
   let maxLossStreak = 0
   const profitCurve: number[] = [0]
-  const hours = new Map<number, { trades: number; wins: number }>()
+  const hours = new Map<number, { trades: number; wins: number; decided: number }>()
 
   const filters = strategy.rules.filters
   const minAtrPct = filters.minAtrPct
@@ -344,7 +346,7 @@ export function backtestStrategy(
     }
 
     // signal evaluation only after warmup, and only if a next candle exists
-    if (i < warmup || i + 1 >= clean.length) continue
+    if (i < warmup || i + horizon >= clean.length) continue
 
     // filters — skip flat / wild markets before considering entries
     if (minAtrPct != null && !(ctx.atrPct > minAtrPct)) continue
@@ -365,7 +367,7 @@ export function backtestStrategy(
     const direction: 'call' | 'put' = callMatch ? 'call' : 'put'
     const entry = clean[i + 1]
     const openPrice = entry.open
-    const closePrice = entry.close
+    const closePrice = clean[i + horizon].close
     let result: 'win' | 'loss' | 'draw'
     if (closePrice === openPrice) result = 'draw'
     else if (direction === 'call') result = closePrice > openPrice ? 'win' : 'loss'
@@ -401,15 +403,16 @@ export function backtestStrategy(
     maxDrawdown = Math.max(maxDrawdown, peak - totalProfit)
 
     const hr = new Date(entry.time * 1000).getUTCHours()
-    const h = hours.get(hr) ?? { trades: 0, wins: 0 }
+    const h = hours.get(hr) ?? { trades: 0, wins: 0, decided: 0 }
     h.trades++
+    if (result !== 'draw') h.decided++
     if (result === 'win') h.wins++
     hours.set(hr, h)
   }
 
   const n = trades.length
   const byHour: HourStat[] = [...hours.entries()]
-    .map(([hour, h]) => ({ hour, trades: h.trades, winRate: Math.round((h.wins / h.trades) * 1000) / 10 }))
+    .map(([hour, h]) => ({ hour, trades: h.trades, winRate: Math.round((h.wins / Math.max(1,h.decided)) * 1000) / 10 }))
     .sort((a, b) => a.hour - b.hour)
 
   return {
@@ -420,7 +423,7 @@ export function backtestStrategy(
     wins,
     losses,
     draws,
-    winRate: n > 0 ? Math.round((wins / n) * 1000) / 10 : 0,
+    winRate: wins + losses ? Math.round((wins / (wins+losses)) * 1000) / 10 : 0,
     totalProfit: round2(totalProfit),
     maxDrawdown: round2(maxDrawdown),
     maxWinStreak,

@@ -9,7 +9,7 @@
     "start:webonly": "NODE_ENV=production bun .next/standalone/server.js 2>&1 | tee server.log",
     "engine": "bun --hot mini-services/po-trader/index.ts",
     "lint": "eslint .",
-    "db:push": "prisma db push --accept-data-loss",
+    "db:push": "prisma db push",
     "db:generate": "prisma generate",
     "db:migrate": "prisma migrate dev",
     "db:reset": "prisma migrate reset"

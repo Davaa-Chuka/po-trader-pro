@@ -64,9 +64,8 @@ export function Header() {
     }
     const next = real ? 'real' : 'demo'
     if (real && accountType !== 'real') {
-      toast.warning('Switching to REAL money account', {
-        description: 'Auto-trades will use real funds. Trade responsibly!',
-      })
+      toast.warning('REAL trading is not enabled in this test release')
+      return
     }
     setAccount(next)
   }
@@ -83,7 +82,7 @@ export function Header() {
             <h1 className="text-sm font-extrabold tracking-tight text-zinc-50 sm:text-base">
               PO TRADER <span className="text-emerald-400">PRO</span>
             </h1>
-            <p className="hidden text-[10px] text-zinc-500 sm:block">Pocket Option Auto-Trading Bot</p>
+            <p className="hidden text-[10px] text-zinc-500 sm:block">Pocket Option Signal Analyzer</p>
           </div>
         </div>
 
@@ -183,7 +182,7 @@ export function Header() {
 
           {/* Demo/Real switch (locked in deriv mode — token-bound account) */}
           <div
-            className="hidden items-center gap-2 sm:flex"
+            className="flex items-center gap-2"
             title={mode === 'deriv'
               ? deriv.authorized
                 ? `Deriv account ${deriv.loginid} is bound to this API token`
@@ -194,7 +193,7 @@ export function Header() {
             <Switch
               checked={accountType === 'real'}
               onCheckedChange={handleAccountSwitch}
-              disabled={mode === 'deriv'}
+              disabled={!socketConnected || mode === 'deriv' || accountType !== 'real'}
               aria-label="Toggle demo/real account"
               className="data-[state=checked]:bg-red-600 data-[state=unchecked]:bg-emerald-700"
             />

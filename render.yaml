@@ -5,9 +5,8 @@
 #          "new from repo" flow) — Render reads this file automatically.
 # Docs:    https://render.com/docs/blueprint-spec
 #
-# NOTE (24/7 operation): free web services spin down after 15 minutes without
-# HTTP traffic, which pauses the bot. For an always-on trading bot choose the
-# Starter plan (or higher) when deploying, or ping /healthz on a schedule.
+# Hosting may suspend inactive free services. A scanner is not 24/7 unless
+# the hosting plan and feed are independently verified. Do not change paid plans automatically.
 #
 # NOTE (persistent data): the SQLite database lives inside the container by
 # default. To persist trades/config across deploys, add a disk:
@@ -25,11 +24,17 @@ services:
     runtime: docker
     dockerfilePath: ./Dockerfile
     healthCheckPath: /healthz
-    autoDeploy: true
+    autoDeploy: false
     envVars:
       - key: NODE_ENV
         value: production
       - key: DATABASE_URL
         value: file:/app/db/custom.db
+      - key: PO_TRADER_OWNER_USER
+        value: owner
+      - key: PO_TRADER_OWNER_PASSWORD
+        sync: false
+      - key: PO_TRADER_EXTERNAL_AI_ENABLED
+        value: "0"
       - key: NEXT_TELEMETRY_DISABLED
         value: "1"

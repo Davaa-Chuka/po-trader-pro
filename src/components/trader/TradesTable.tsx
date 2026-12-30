@@ -30,12 +30,12 @@ export function TradesTable() {
       toast.info('No trades to export yet')
       return
     }
-    const header = 'id,asset,direction,amount,payout,expiry_s,open_price,close_price,open_time,close_time,status,profit,confidence,is_demo,source'
+    const header = 'id,asset,direction,amount,payout,expiry_s,open_price,close_price,open_time,close_time,status,lifecycle,market,profit,confidence,is_demo,source'
     const rows = sorted.map(t => [
       t.id, t.asset, t.direction, t.amount, t.payout, t.expirySeconds,
       t.openPrice ?? '', t.closePrice ?? '',
       new Date(t.openTime).toISOString(), t.closeTime ? new Date(t.closeTime).toISOString() : '',
-      t.status, t.profit, t.confidence, t.isDemo ? 1 : 0, t.source,
+      t.status, t.lifecycle ?? 'unverified', t.market ?? 'unverified', t.profit, t.confidence, t.isDemo ? 1 : 0, t.source,
     ].join(','))
     const csv = [header, ...rows].join('\n')
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' })
@@ -161,14 +161,14 @@ export function TradesTable() {
                 <TableCell className="py-1.5">
                   <span className="flex justify-center">
                     {t.source === 'bot'
-                      ? <Bot className="h-3.5 w-3.5 text-emerald-500" title="Bot trade" />
-                      : <Hand className="h-3.5 w-3.5 text-zinc-500" title="Manual trade" />}
+                      ? <span title="Bot trade"><Bot className="h-3.5 w-3.5 text-emerald-500" aria-label="Bot trade" /></span>
+                      : <span title="Manual trade"><Hand className="h-3.5 w-3.5 text-zinc-500" aria-label="Manual trade" /></span>}
                   </span>
                 </TableCell>
                 <TableCell className="py-1.5 text-right">
                   {t.status === 'open' ? (
                     <Badge variant="outline" className="animate-pulse border-amber-800/60 bg-amber-950/40 px-1.5 text-[9px] font-bold text-amber-300">
-                      OPEN
+                      {t.lifecycle==='UNKNOWN'?'UNRESOLVED':t.lifecycle==='REQUESTED'?'PENDING SAVE':'OPEN'}
                     </Badge>
                   ) : (
                     <span className={cn(

@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
-import { useTrader, type TelegramConfig } from './store'
+import { useTrader } from './store'
 import {
   Send, Eye, EyeOff, Zap, CheckCircle2, XCircle, Circle,
   Terminal, MessageSquareText, Bot, Coins, Info,
@@ -29,11 +29,10 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
   // pull engine config into the local inputs once it arrives
   // — setState-during-render pattern (React docs: adjusting state when a value
   //   changes; same approach as the Header balance flash)
-  const [syncedFrom, setSyncedFrom] = useState<TelegramConfig | null>(null)
-  if (cfg && cfg !== syncedFrom) {
-    setSyncedFrom(cfg)
-    setToken(cfg.token ?? '')
-    setChatId(cfg.chatId ?? '')
+  const configKey = cfg ? JSON.stringify([cfg.minConfidence, cfg.notifySignals, cfg.notifyTrades, cfg.notifyStatus]) : null
+  const [syncedFrom, setSyncedFrom] = useState<string | null>(null)
+  if (cfg && configKey !== syncedFrom) {
+    setSyncedFrom(configKey)
     setMinConf(cfg.minConfidence ?? 75)
     setNotifySignals(cfg.notifySignals ?? true)
     setNotifyTrades(cfg.notifyTrades ?? true)
@@ -41,23 +40,27 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
   }
 
   const dirty =
-    token.trim() !== (cfg?.token ?? '') ||
-    chatId.trim() !== (cfg?.chatId ?? '') ||
+    token.trim() !== '' ||
+    chatId.trim() !== '' ||
     minConf !== (cfg?.minConfidence ?? 75) ||
     notifySignals !== (cfg?.notifySignals ?? true) ||
     notifyTrades !== (cfg?.notifyTrades ?? true) ||
     notifyStatus !== (cfg?.notifyStatus ?? true)
 
-  const save = (patch: Record<string, unknown>) => {
+  const save = async (patch: Record<string, unknown>) => {
     setSaving(true)
-    saveTelegram(patch as never)
-    setTimeout(() => setSaving(false), 600)
+    try {
+      if (await saveTelegram(patch as never)) {
+        if ('token' in patch) setToken('')
+        if ('chatId' in patch) setChatId('')
+      }
+    } finally { setSaving(false) }
   }
 
   const saveAll = () => {
     save({
-      token: token.trim(),
-      chatId: chatId.trim(),
+      ...(token.trim() ? { token: token.trim() } : {}),
+      ...(chatId.trim() ? { chatId: chatId.trim() } : {}),
       minConfidence: minConf,
       notifySignals, notifyTrades, notifyStatus,
       enabled: cfg?.enabled ?? false,
@@ -152,7 +155,7 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
                 type={showToken ? 'text' : 'password'}
                 value={token}
                 onChange={e => setToken(e.target.value)}
-                placeholder="123456:ABC-DEF…"
+                placeholder={status?.configured ? 'Saved · enter only to replace' : '123456:ABC-DEF…'}
                 spellCheck={false}
                 autoComplete="off"
                 className="h-8 border-zinc-800 bg-zinc-900/60 pr-8 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-700"
@@ -169,13 +172,13 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
           </label>
           <label className="block">
             <span className="mb-1 flex items-center gap-1 text-[10px] font-bold uppercase tracking-wide text-zinc-500">
-              Chat ID <span className="text-zinc-600">(leave empty → auto-detect on first message)</span>
+              Chat ID <span className="text-zinc-600">(explicit private owner chat)</span>
             </span>
             <Input
               type="text"
               value={chatId}
-              onChange={e => setChatId(e.target.value.replace(/[^0-9-]/g, ''))}
-              placeholder="e.g. 123456789"
+              onChange={e => setChatId(e.target.value.replace(/[^0-9]/g, ''))}
+              placeholder={status?.configured ? 'Saved · enter only to replace' : 'e.g. 123456789'}
               spellCheck={false}
               className="h-8 border-zinc-800 bg-zinc-900/60 font-mono text-[11px] text-zinc-200 placeholder:text-zinc-700"
             />
@@ -245,7 +248,7 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
           <Button
             size="sm"
             variant="outline"
-            disabled={!(cfg?.token && cfg?.chatId) || !socketConnected}
+            disabled={!status?.configured || !socketConnected || saving}
             onClick={() => testTelegram()}
             className="h-7 border-zinc-700 bg-zinc-900 text-[11px] font-bold text-zinc-200 hover:border-amber-700 hover:bg-amber-950/40 hover:text-amber-300 disabled:opacity-40"
           >
@@ -253,7 +256,7 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
           </Button>
           <Button
             size="sm"
-            disabled={!(cfg?.token && cfg?.chatId) || !socketConnected}
+            disabled={!status?.configured || !socketConnected || saving}
             onClick={() => save({ enabled: !enabled })}
             className={cn(
               'h-7 px-3 text-[11px] font-bold',
@@ -268,9 +271,7 @@ export function TelegramPanel({ inDialog = false }: { inDialog?: boolean }) {
 
         <p className="flex items-start gap-1 text-[9px] leading-relaxed text-zinc-600">
           <Info className="mt-0.5 h-3 w-3 shrink-0" />
-          Create a bot with Telegram&apos;s @BotFather, paste its token here, then message the bot anything —
-          the chat ID is detected automatically. The bridge long-polls Telegram from the trading engine
-          (no webhook or public URL needed).
+          Create a bot with Telegram&apos;s @BotFather and enter its token and your private chat ID. Saved credentials are hidden; blank inputs keep existing values. Remote start is limited to local simulation.
         </p>
       </div>
     </div>

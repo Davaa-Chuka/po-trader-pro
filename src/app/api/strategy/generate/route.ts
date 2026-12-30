@@ -137,6 +137,9 @@ DESIGN SANITY RULES (your JSON is machine-validated — violations are rejected)
 Respond with ONLY one valid JSON object matching the schema — no markdown fences, no commentary, no trailing text.`
 
 export async function POST(req: NextRequest) {
+  if (process.env.PO_TRADER_EXTERNAL_AI_ENABLED !== '1') {
+    return NextResponse.json({ error: 'External AI is not enabled for this test release' }, { status: 503 })
+  }
   try {
     const body = (await req.json().catch(() => null)) as GenerateBody | null
     const prompt = (body?.prompt ?? '').toString().trim().slice(0, 2000)

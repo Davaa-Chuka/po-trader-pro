@@ -40,10 +40,11 @@ const PRESETS = {
 } as const
 
 export function BotPanel() {
-  const { config, updateConfig, startBot, stopBot, botRunning, mode, stats, adaptive } = useTrader()
+  const { config, updateConfig, startBot, stopBot, botRunning, mode, stats, adaptive, accountType, socketConnected } = useTrader()
 
   // local state mirrors config to keep inputs responsive (adjust during render
   // when the store pushes a different value — React's derived-state pattern)
+  const [strengthDraft,setStrengthDraft]=useState<number|null>(null)
   const [amount, setAmount] = useState(String(config?.tradeAmount ?? '1'))
   const [maxTrades, setMaxTrades] = useState(String(config?.maxTrades ?? '30'))
   const [stopLoss, setStopLoss] = useState(String(config?.stopLoss ?? '50'))
@@ -80,18 +81,18 @@ export function BotPanel() {
   }
 
   const botStats = stats?.bot
-  const canTrade = mode !== 'disconnected'
+  const canTrade = socketConnected && mode !== 'disconnected'
+  const canAutoDemo = canTrade && mode === 'simulation' && accountType === 'demo'
 
   // detect active preset (config fully matches a preset's values)
   const activePreset = (Object.keys(PRESETS) as Array<keyof typeof PRESETS>).find(k => {
     const p = PRESETS[k].config as Record<string, number | boolean>
-    return Object.entries(p).every(([key, val]) => (config as Record<string, unknown>)[key] === val)
+    return Object.entries(p).every(([key, val]) => config[key as keyof typeof config] === val)
   })
 
-  const applyPreset = (key: keyof typeof PRESETS) => {
-    const p = PRESETS[key]
-    updateConfig({ ...p.config })
-    toast.success(`${p.label} preset applied`, { description: p.hint })
+  const applyPreset = async (key: keyof typeof PRESETS) => {
+    const p=PRESETS[key]
+    if(await updateConfig({...p.config}))toast.success(p.label+' preset saved')
   }
 
   const uptime = botStats?.sessionStart ? Math.max(0, now - botStats.sessionStart) : 0
@@ -109,14 +110,10 @@ export function BotPanel() {
       return
     }
     startBot()
-    toast.success('Auto-trade bot started', {
-      description: `Scanning ${config.selectedAssets.length} pairs · ${config.expirySeconds}s expiry · min ${config.minConfidence}% confidence`,
-    })
   }
 
   const handleStop = () => {
     stopBot()
-    toast.info('Auto-trade bot stopped')
   }
 
   const commitAmount = () => updateConfig({ tradeAmount: Math.max(0.1, parseFloat(amount) || 1) })
@@ -139,7 +136,7 @@ export function BotPanel() {
       <div className="flex items-center justify-between border-b border-zinc-800/80 px-3 py-2">
         <h2 className="flex items-center gap-1.5 text-xs font-bold uppercase tracking-wider text-zinc-400">
           <Bot className="h-3.5 w-3.5 text-emerald-500" />
-          Auto-Trade Bot
+          Signal Scanner & DEMO
         </h2>
         <span className={cn(
           'rounded-full px-2 py-0.5 text-[10px] font-bold',
@@ -151,11 +148,19 @@ export function BotPanel() {
 
       <ScrollArea className="min-h-0 flex-1 px-3">
         <div className="space-y-4 pb-3">
+          <div className="rounded-lg border border-zinc-800 p-2 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-zinc-200">{config.autoTrade ? 'AUTO · LOCAL DEMO' : 'SIGNAL ONLY'}</span>
+              <Switch checked={config.autoTrade === true} disabled={!socketConnected || (!config.autoTrade && (!canAutoDemo || botRunning))}
+                onCheckedChange={v => updateConfig({ autoTrade: v })} aria-label="Enable local DEMO automatic simulation" />
+            </div>
+            <p className="mt-1 text-[10px] text-zinc-400">Signal only does not place orders. Automatic orders are only available in local DEMO simulation.</p>
+          </div>
           {/* ── Big START / STOP buttons ── */}
           <div className="grid grid-cols-2 gap-2">
             <Button
               onClick={handleStart}
-              disabled={botRunning}
+              disabled={botRunning || !canTrade || (config.autoTrade && !canAutoDemo)}
               className={cn(
                 'h-14 flex-col gap-0.5 text-sm font-extrabold tracking-wide',
                 botRunning
@@ -164,7 +169,7 @@ export function BotPanel() {
               )}
             >
               <Play className="h-5 w-5" />
-              START BOT
+              START SCAN
             </Button>
             <Button
               onClick={handleStop}
@@ -177,7 +182,7 @@ export function BotPanel() {
               )}
             >
               <Square className="h-5 w-5" />
-              STOP BOT
+              STOP SCAN
             </Button>
           </div>
 
@@ -249,18 +254,19 @@ export function BotPanel() {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <Label className="flex items-center gap-1 text-[11px] font-semibold text-zinc-400">
-                <Target className="h-3 w-3 text-amber-400" /> Min confidence
+                <Target className="h-3 w-3 text-amber-400" /> Minimum strength score
               </Label>
-              <span className="font-mono text-xs font-bold text-amber-400">{config.minConfidence}%</span>
+              <span className="font-mono text-xs font-bold text-amber-400">{strengthDraft??config.minConfidence}%</span>
             </div>
             <Slider
-              value={[config.minConfidence]}
+              value={[strengthDraft??config.minConfidence]}
               min={55}
               max={95}
               step={1}
-              onValueChange={([v]) => updateConfig({ minConfidence: v })}
+              onValueChange={([v])=>setStrengthDraft(v)}
+              onValueCommit={async ([v])=>{await updateConfig({minConfidence:v});setStrengthDraft(null)}}
               className="py-1 [&_[role=slider]]:border-amber-700 [&_[role=slider]]:bg-zinc-800"
-              aria-label="Minimum signal confidence"
+              aria-label="Minimum uncalibrated strength score"
             />
             <p className="text-[9px] leading-tight text-zinc-600">
               Higher = fewer but stronger signals. Breakeven win-rate at 92% payout is 52.1%.
@@ -525,15 +531,13 @@ export function BotPanel() {
                   )}
                 </Label>
                 <p className="text-[9px] text-zinc-600">
-                  Auto-tune per-asset confidence from live results (needs ≥8 trades/asset)
+                  Not enabled until independent calibration is verified.
                 </p>
               </div>
               <Switch
                 checked={config.adaptiveThresholds}
-                onCheckedChange={(v) => {
-                  updateConfig({ adaptiveThresholds: v })
-                  if (v) toast.info('Adaptive thresholds on', { description: 'Underperforming assets get a raised bar, overachievers get eased — learned from your live trade history.' })
-                }}
+                disabled
+                onCheckedChange={()=>{}}
                 className="data-[state=checked]:bg-purple-600"
                 aria-label="Toggle adaptive thresholds"
               />

@@ -1,19 +1,8 @@
 import type { Metadata, Viewport } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
-  subsets: ["latin"],
-});
-
-const geistMono = Geist_Mono({
-  variable: "--font-geist-mono",
-  subsets: ["latin"],
-});
-
 export const metadata: Metadata = {
-  title: "PO Trader Pro — Pocket Option Auto-Trading Bot",
+  title: "PO Trader Pro — Signal Analyzer",
   description:
     "Auto-trading bot for Pocket Option: live SSID connection, multi-indicator confluence signals with CALL/PUT direction and precise timing, demo & real account automation, balance tracking, backtesting and AI market analysis.",
   keywords: [
@@ -21,9 +10,6 @@ export const metadata: Metadata = {
     "CALL PUT signals", "SSID", "OTC pairs", "binary bot",
   ],
   authors: [{ name: "PO Trader Pro" }],
-  icons: {
-    icon: "https://z-cdn.chatglm.cn/z-ai/static/logo.svg",
-  },
 };
 
 export const viewport: Viewport = {
@@ -40,7 +26,7 @@ export default function RootLayout({
   return (
     <html lang="en" className="dark" suppressHydrationWarning>
       <body
-        className={`${geistSans.variable} ${geistMono.variable} antialiased bg-zinc-950 text-zinc-100`}
+        className="antialiased bg-zinc-950 text-zinc-100"
       >
         {children}
       </body>

@@ -5,7 +5,7 @@ import { DollarSign, Target, TrendingUp, ListOrdered, Zap, Bot, Crosshair } from
 import { cn } from '@/lib/utils'
 
 export function StatsCards() {
-  const { stats, balance, signals, botRunning, mode, trades } = useTrader()
+  const { stats, balance, signals, botRunning, mode, trades, config } = useTrader()
 
   const winRate = stats?.winRate ?? 0
   const profit = stats?.profit ?? 0
@@ -25,11 +25,11 @@ export function StatsCards() {
       chip: mode === 'simulation' ? 'from-amber-500/20 to-amber-700/10 text-amber-500' : 'from-emerald-500/20 to-emerald-700/10 text-emerald-500',
     },
     {
-      label: 'Win Rate',
-      value: totalTrades > 0 ? `${winRate}%` : '—',
+      label: 'Observed win rate',
+      value: (stats?.wins??0)+(stats?.losses??0)>0 ? `${winRate}%` : '—',
       icon: Target,
       tone: winRate >= 60 ? 'emerald' : winRate >= 52 ? 'amber' : totalTrades === 0 ? 'zinc' : 'red',
-      sub: `${totalTrades} settled trades`,
+      sub: `${totalTrades} settled simulation trades`,
       chip: winRate >= 60 ? 'from-emerald-500/20 to-emerald-700/10 text-emerald-500' : winRate >= 52 ? 'from-amber-500/20 to-amber-700/10 text-amber-500' : totalTrades === 0 ? 'from-zinc-500/15 to-zinc-700/10 text-zinc-500' : 'from-red-500/20 to-red-700/10 text-red-500',
     },
     {
@@ -69,7 +69,7 @@ export function StatsCards() {
       value: botRunning ? 'RUNNING' : 'IDLE',
       icon: Bot,
       tone: botRunning ? 'emerald' : 'zinc',
-      sub: botRunning ? 'auto-trading active' : 'press START to begin',
+      sub: botRunning ? (config?.autoTrade && mode === 'simulation' ? 'DEMO simulator active' : 'signal scanner active') : 'press START to begin',
       chip: botRunning ? 'from-emerald-500/20 to-emerald-700/10 text-emerald-500' : 'from-zinc-500/15 to-zinc-700/10 text-zinc-500',
       live: botRunning,
     },

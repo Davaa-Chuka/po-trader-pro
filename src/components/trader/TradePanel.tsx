@@ -8,6 +8,8 @@ import { useTrader } from './store'
 import { TrendingUp, TrendingDown, Zap, Coins } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { toast } from 'sonner'
+import { ledgerAllowsOrders } from '@/lib/ledger-ui'
+import { simulationOrdersEnabled } from '@/lib/web-simulation-guard'
 
 const AMOUNT_CHIPS = [1, 2, 5, 10]
 const EXPIRY_CHIPS: { v: number; label: string }[] = [
@@ -18,7 +20,7 @@ const EXPIRY_CHIPS: { v: number; label: string }[] = [
 ]
 
 export function TradePanel({ asset }: { asset: string }) {
-  const { manualTrade, mode, config, prices, balance, assets } = useTrader()
+  const { manualTrade, mode, config, prices, balance, assets, socketConnected, accountType, ledger } = useTrader()
   const [amount, setAmount] = useState(String(config?.tradeAmount ?? '1'))
   const [expiry, setExpiry] = useState(String(config?.expirySeconds ?? '60'))
   const [synced, setSynced] = useState<string | null>(null)
@@ -32,7 +34,7 @@ export function TradePanel({ asset }: { asset: string }) {
   }
 
   const price = prices[asset]
-  const disabled = mode === 'disconnected'
+  const disabled = !ledgerAllowsOrders(ledger) || !simulationOrdersEnabled({ mode, config, socketConnected, accountType })
   const payout = assets.find(a => a.asset === asset)?.payout ?? 92
   const amt = Math.max(0.1, parseFloat(amount) || 1)
   const potentialWin = +(amt * payout / 100).toFixed(2)
@@ -43,10 +45,8 @@ export function TradePanel({ asset }: { asset: string }) {
       toast.error('Amount exceeds balance')
       return
     }
+    if (disabled) return
     manualTrade(direction, amt, parseInt(expiry))
-    toast.success(`${direction === 'call' ? 'CALL ▲' : 'PUT ▼'} order placed`, {
-      description: `${asset} · $${amt} · ${expiry}s expiry${price ? ` @ ${price}` : ''} · +$${potentialWin} if right`,
-    })
   }
 
   return (
@@ -169,7 +169,7 @@ export function TradePanel({ asset }: { asset: string }) {
       </div>
       {disabled && (
         <p className="flex items-center gap-1 text-[10px] text-zinc-600">
-          <Zap className="h-3 w-3" /> Connect (or start simulation) to trade manually
+          <Zap className="h-3 w-3" /> Enable local DEMO simulation orders to use manual trade controls
         </p>
       )}
     </div>

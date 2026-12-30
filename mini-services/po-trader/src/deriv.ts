@@ -141,7 +141,7 @@ export interface DerivEvents {
   symbolOk: (symbol: string, digits: number) => void
   symbolBad: (symbol: string) => void
   candles: (symbol: string, candles: Candle[], pipSize: number) => void
-  tick: (symbol: string, price: number) => void
+  tick: (symbol: string, price: number, epoch: number) => void
   buyOk: (localId: string, contract: { contractId: number; buyPrice: number; payout: number }) => void
   buyFail: (localId: string, reason: string) => void
   contract: (state: DerivContractState) => void
@@ -206,19 +206,31 @@ export class DerivClient extends EventEmitter {
   private open() {
     const ws = new WebSocket(DERIV_WS, { handshakeTimeout: 15000 })
     this.ws = ws
+    this.probeStreamDone = false
+    this.symbolBad.clear()
     ws.on('open', () => {
+      if (this.ws !== ws) return
       this.connected = true
       this.emit('log', 'Deriv WebSocket connected')
       this.emit('connected')
       this.startLoops()
+      this.restartPolling()
       if (this.token) this.authorize(this.token)
+      for (const symbol of this.watched.keys()) this.watch(symbol,true)
       this.probeCatalog()
     })
-    ws.on('message', (data: WebSocket.RawData) => this.handleMessage(data.toString()))
+    ws.on('message', (data: WebSocket.RawData) => { if (this.ws === ws) this.handleMessage(data.toString()) })
     ws.on('error', (err: Error) => {
-      if (!this.connected) this.emit('log', `Deriv WS error: ${err.message}`)
+      if (this.ws === ws && !this.connected) this.emit('log', 'Deriv WS error')
     })
     ws.on('close', (code: number) => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.stopLoops()
+      this.account = null
+      this.streaming = false
+      this.streamIds.clear()
+      this.historyDepth.clear()
       const wasConnected = this.connected
       this.connected = false
       this.authorized = false
@@ -227,7 +239,8 @@ export class DerivClient extends EventEmitter {
         this.emit('closed', 'user')
         return
       }
-      if (wasConnected) this.emit('log', `Deriv connection closed (code ${code}) — reconnecting in 5s…`)
+      this.emit('closed', 'socket closed')
+      if (wasConnected) this.emit('log', 'Deriv disconnected, retrying')
       this.scheduleReconnect(5000)
     })
   }
@@ -242,11 +255,17 @@ export class DerivClient extends EventEmitter {
 
   disconnect(silent = false) {
     this.closedByUser = true
+    this.token=''
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     this.stopLoops()
     if (this.ws) { try { this.ws.close(1000) } catch { /* ignore */ } this.ws = null }
     this.connected = false
     this.authorized = false
+    this.streaming = false
+    this.streamIds.clear()
+    this.watched.clear()
+    this.historyDepth.clear()
+    this.account = null
     this.failAllPending('disconnected')
     if (!silent) this.emit('closed', 'user')
   }
@@ -296,9 +315,14 @@ export class DerivClient extends EventEmitter {
 
   /** Queue a request; resolves with the full response object. */
   raw(req: Record<string, unknown>): Promise<any> {
+    if ('buy' in req || 'sell' in req) return Promise.reject(new Error('Broker orders locked'))
+    const socket = this.ws
     return new Promise((resolve, reject) => {
       if (this.closedByUser) { reject(new Error('client closed')); return }
-      this.reqQueue.push({ req, resolve, reject, tries: 0 })
+      this.reqQueue.push({ req, reject, tries: 0, resolve: value => {
+        if (this.ws === socket) resolve(value)
+        else reject(new Error('Connection changed'))
+      } })
       if (this.queueTimer) this.drainQueue()
     })
   }
@@ -325,9 +349,9 @@ export class DerivClient extends EventEmitter {
     if (data.msg_type === 'candle' && data.candle) {
       const c = data.candle
       this.emit('candles', c.symbol, [{ time: c.open_time ?? c.epoch, open: c.open, high: c.high, low: c.low, close: c.close }], 0)
-      this.emit('tick', c.symbol, c.close)
+      this.emit('tick', c.symbol, c.close, c.epoch)
     } else if (data.msg_type === 'tick' && data.tick) {
-      this.emit('tick', data.tick.symbol, data.tick.quote)
+      this.emit('tick', data.tick.symbol, data.tick.quote, data.tick.epoch)
     }
   }
 
@@ -337,9 +361,10 @@ export class DerivClient extends EventEmitter {
     // Probe one small request per catalog symbol (spaced by the queue).
     // Symbols that respond OK are marked available; failures marked bad.
     // Also probes whether subscribe streams work (region-dependent).
+    const socket = this.ws
     this.emit('log', `Probing ${DERIV_CATALOG.length} Deriv symbols…`)
     for (const def of DERIV_CATALOG) {
-      if (this.closedByUser) return
+      if (this.closedByUser || socket !== this.ws) return
       try {
         const res = await this.raw({ ticks_history: def.symbol, count: 1, end: 'latest', style: 'candles', granularity: 60 })
         const cs = res?.candles ?? []
@@ -354,6 +379,7 @@ export class DerivClient extends EventEmitter {
           this.emit('symbolBad', def.symbol)
         }
       } catch {
+        if (socket !== this.ws) return
         this.symbolBad.add(def.symbol)
         this.emit('symbolBad', def.symbol)
       }
@@ -373,6 +399,7 @@ export class DerivClient extends EventEmitter {
             this.emit('log', `Streaming mode active (subscribed to ${target.symbol})`)
           }
         } catch {
+          if (socket !== this.ws) return
           this.streaming = false
           this.emit('streamingMode', false)
           this.emit('log', 'Streams unavailable in this region — using polled live data (~5s refresh)')
@@ -412,7 +439,7 @@ export class DerivClient extends EventEmitter {
       if (!Array.isArray(cs) || !cs.length) return
       const candles: Candle[] = cs.map((c: any) => ({ time: c.epoch, open: c.open, high: c.high, low: c.low, close: c.close }))
       this.emit('candles', symbol, candles, res?.pip_size ?? 0)
-      this.emit('tick', symbol, candles[candles.length - 1].close)
+      // M1 open timestamps are not transaction timestamps.
     } catch { /* transient — next poll retries */ }
   }
 
@@ -429,8 +456,9 @@ export class DerivClient extends EventEmitter {
     // deep history: fetch once, with a 60s retry cadence if still shallow
     if (deep && (!hadDeep || now - this.lastDeepFetch.get(symbol)! > 60_000)) {
       this.lastDeepFetch.set(symbol, now)
+      const socket = this.ws
       this.fetchHistory(symbol, 1500)
-        .then(cs => { if (cs.length) this.emit('candles', symbol, cs, 0) })
+        .then(cs => { if (socket === this.ws && cs.length) this.emit('candles', symbol, cs, 0) })
         .catch(() => {})
     }
     this.restartPolling()
@@ -462,12 +490,12 @@ export class DerivClient extends EventEmitter {
   /** Poller: in polling mode, refresh each watched symbol every ~5s (staggered). */
   private restartPolling() {
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null }
-    if (this.streaming || this.closedByUser) return
+    if (this.closedByUser) return
     this.pollTimer = setInterval(() => {
       if (!this.connected) return
       const now = Date.now()
       for (const [symbol, lastAt] of this.watched) {
-        if (now - lastAt >= 4800) {
+        if (now - lastAt >= (this.streamIds.has(symbol) ? 15000 : 4800)) {
           this.watched.set(symbol, now)
           this.pollSymbol(symbol).catch(() => {})
           break // one request per tick — queue spacing handles politeness
@@ -479,10 +507,12 @@ export class DerivClient extends EventEmitter {
   // ─── Account / trading (requires API token) ──────────────────────────────
 
   private async authorize(token: string) {
+    const socket = this.ws
     try {
       const res = await this.raw({ authorize: token })
       const a = res?.authorize
-      if (!a) throw new Error('empty authorize response')
+      if (this.ws !== socket) return
+      if (!a || ![0,1,false,true].includes(a.is_virtual)) throw new Error('empty authorize response')
       this.authorized = true
       this.account = {
         loginid: a.loginid ?? '',
@@ -490,13 +520,14 @@ export class DerivClient extends EventEmitter {
         currency: a.currency ?? 'USD',
         balance: typeof a.balance === 'number' ? a.balance : 0,
       }
-      this.emit('log', `Deriv authorized: ${this.account.loginid} (${this.account.isVirtual ? 'DEMO (virtual)' : 'REAL'} · ${this.account.currency})`)
+      this.emit('log', `Deriv authorized: (${this.account.isVirtual ? 'DEMO (virtual)' : 'REAL'} · ${this.account.currency})`)
       this.emit('authOk', this.account)
       this.refreshBalance().catch(() => {})
     } catch (err) {
+      if (this.ws !== socket) return
       this.authorized = false
-      const msg = err instanceof Error ? err.message : String(err)
-      this.emit('log', `Deriv authorize failed: ${msg} — continuing with live market data + paper trading`)
+      const msg = "Account not verified"
+      this.emit('log', `Deriv authorize failed: ${msg} — continuing with market data only`)
       this.emit('authFail', msg)
     }
   }
@@ -558,7 +589,7 @@ export class DerivClient extends EventEmitter {
     try {
       const res = await this.raw({ proposal_open_contract: 1, contract_id: contractId })
       const p = res?.proposal_open_contract
-      if (!p) return null
+      if (!p || String(p.contract_id) !== String(contractId) || !Number.isFinite(p.profit) || ![0,1,false,true].includes(p.is_sold)) return null
       return {
         contractId,
         isSold: !!p.is_sold,

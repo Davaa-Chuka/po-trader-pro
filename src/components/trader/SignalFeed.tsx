@@ -9,9 +9,12 @@ import { useTrader } from './store'
 import { TrendingUp, TrendingDown, Zap, Timer, ChevronDown, ChevronUp, Download } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
+import { activeSignalMatchesFeed, signalSourceLabel,liveQuoteAllowsSignal } from '@/lib/signal-provenance'
+import { ledgerAllowsOrders } from '@/lib/ledger-ui'
+import { simulationSignalEntryAllowed } from '@/lib/web-simulation-guard'
 
 export function SignalFeed() {
-  const { signals, config, lastScan, botRunning, takeSignal, mode } = useTrader()
+  const { signals, config, lastScan, botRunning, takeSignal, mode, socketConnected, accountType, ledger,poConnection,priceTimes } = useTrader()
   // SSR-safe clock: 0 until mounted (server/client Date.now() differ →
   // hydration mismatch risk); time-ago renders guard against it
   const [now, setNow] = useState(0)
@@ -30,9 +33,9 @@ export function SignalFeed() {
       toast.info('No signals to export yet')
       return
     }
-    const header = 'asset,direction,confidence_pct,expiry_s,created_at,entry_at,expires_at,price,payout,regime,acted,ema,rsi,stoch,macd,bollinger,pattern,sr,momentum,mtf,htf,reasons'
+    const header = 'asset,direction,strength_score,source,account_mode,engine_version,expiry_s,created_at,entry_at,expires_at,price,payout,regime,acted,ema,rsi,stoch,macd,bollinger,pattern,sr,momentum,mtf,htf,reasons'
     const rows = sorted.map(s => [
-      s.asset, s.direction, s.confidence, s.expirySeconds,
+      s.asset, s.direction, s.confidence, s.provenance?.source ?? 'unverified', s.provenance?.mode ?? 'unknown', s.provenance?.version ?? 'unknown', s.expirySeconds,
       new Date(s.createdAt).toISOString(),
       new Date(s.entryAt).toISOString(),
       new Date(s.expiresAt).toISOString(),
@@ -63,9 +66,9 @@ export function SignalFeed() {
           Live Signals
           <span
             className="rounded border border-emerald-800/60 bg-emerald-950/40 px-1 py-0.5 text-[8px] font-bold text-emerald-400"
-            title="10-component confluence: 8 M1 indicators + M5 trend alignment + M15 macro veto — with per-asset adaptive thresholds"
+            title="Uncalibrated strength score, not probability of winning. 10-component confluence: 8 M1 indicators + M5 trend alignment + M15 macro veto — with per-asset adaptive thresholds"
           >
-            v9 · ACCURATE
+            Confluence score
           </span>
         </h2>
         <div className="flex items-center gap-2">
@@ -124,9 +127,9 @@ export function SignalFeed() {
           {sorted.length === 0 && (
             <div className="px-4 py-10 text-center">
               <Zap className="mx-auto mb-2 h-8 w-8 text-zinc-800" />
-              <p className="text-xs font-medium text-zinc-500">Waiting for signals…</p>
+              <p className="text-xs font-medium text-zinc-500">WAIT · No qualified signal yet</p>
               <p className="mt-1 text-[10px] text-zinc-600">
-                The engine scans every candle close on selected pairs
+                The scanner must qualify a signal from available data. Score is not a verified win probability.
               </p>
             </div>
           )}
@@ -135,12 +138,13 @@ export function SignalFeed() {
             const strong = s.confidence >= minConf
             const secondsToEntry = Math.max(0, Math.round((s.entryAt - now) / 1000))
             const secondsToExpiry = Math.max(0, Math.round((s.expiresAt - now) / 1000))
-            const isPending = now < s.entryAt
-            const isActive = now >= s.entryAt && now < s.expiresAt
+            const eligible = socketConnected && ledgerAllowsOrders(ledger) && liveQuoteAllowsSignal(mode,poConnection.phase,priceTimes[s.asset],now) && activeSignalMatchesFeed(s,mode,accountType,now)
+            const isPending = eligible && now < s.entryAt
+            const isActive = eligible && now >= s.entryAt && now < s.expiresAt
             const expired = now >= s.expiresAt
             const isOpen = expanded === s.id
             const isFresh = now - s.createdAt < 8000
-            const canTake = !s.acted && now < s.expiresAt && mode !== 'disconnected'
+            const canTake = eligible && ledgerAllowsOrders(ledger) && simulationSignalEntryAllowed({ socketConnected, mode, accountType, config }, s, now)
             return (
               <div
                 key={s.id}
@@ -188,6 +192,7 @@ export function SignalFeed() {
                         return null
                       })()}
                     </div>
+                    <div className="mt-0.5 text-[9px] text-zinc-500">{signalSourceLabel(s.provenance)}{!eligible && !expired ? ' · historical / not active' : ''}</div>
                     <div className="mt-0.5 flex items-center gap-2">
                       <div className="h-1 w-16 overflow-hidden rounded-full bg-zinc-800">
                         <div
@@ -215,7 +220,7 @@ export function SignalFeed() {
                             ? 'take-glow-call bg-emerald-600/90 text-white hover:bg-emerald-500'
                             : 'take-glow-put bg-red-600/90 text-white hover:bg-red-500'
                         )}
-                        title="Take this signal manually at your configured stake"
+                        title="Take this signal in local DEMO simulation at the scheduled entry"
                       >
                         TAKE {isCall ? '▲' : '▼'}
                       </button>
@@ -231,9 +236,9 @@ export function SignalFeed() {
                       </span>
                     )}
                     {expired && (
-                      <span className="rounded bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-zinc-600">SETTLED</span>
+                      <span className="rounded bg-zinc-900 px-1.5 py-0.5 text-[10px] font-bold text-zinc-600">EXPIRED</span>
                     )}
-                    <span className="text-[9px] text-zinc-600">{s.expirySeconds}s · {s.payout}%</span>
+                    <span className="text-[9px] text-zinc-600">{s.expirySeconds}s · {s.provenance?.payoutVerified ? s.payout + '% payout' : 'payout unverified'}</span>
                   </div>
 
                   <div className="shrink-0 text-zinc-600">

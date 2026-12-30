@@ -3,10 +3,14 @@
 // management, signal engine, auto-trade bot, trade settlement, backtests,
 // persistence to the Next.js API, and the socket.io bridge to the frontend.
 
+import { openSync, closeSync, fsyncSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
 import { createServer } from 'http'
-import { Server } from 'socket.io'
+import { Server, type ServerOptions } from 'socket.io'
 import type { AssetInfo, BotConfig, Candle, ServiceStatus, Signal, TradeRecord } from './src/types'
-import { DEFAULT_CONFIG } from './src/types'
+import { randomUUID } from 'node:crypto'
+import { DEMO_LEDGER, RECEIPT_VERSION, signalReceiptId, DEFAULT_CONFIG } from './src/types'
+import { validateSettings, confirmedSettings } from './src/config-validation'
 import { PocketOptionClient } from './src/pocket-option'
 import { MarketSimulator } from './src/simulator'
 import { CandleManager } from './src/candle-manager'
@@ -25,7 +29,26 @@ const PORT = 3030
 const NEXT_API = process.env.ENGINE_NEXT_API ?? 'http://localhost:3000/api'
 const MAX_CANDLES = 2000
 const SCAN_CANDLES = 500
-const CODE_VERSION = 'v10-deriv'
+const CODE_VERSION = RECEIPT_VERSION
+function nextFetch(url: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers)
+  const token = process.env.PO_TRADER_INTERNAL_TOKEN
+  if (token) headers.set('x-po-internal-token', token)
+  return fetch(url, {signal:AbortSignal.timeout(3500),...init, headers, redirect:'error'})
+}
+async function boundedAck(write?:Promise<boolean>) {
+  if (!write) return false
+  let timer:ReturnType<typeof setTimeout>|undefined
+  try {
+    return await Promise.race([write,new Promise<boolean>(resolve=>{
+      timer=setTimeout(()=>resolve(false),4000)
+    })])
+  } finally { clearTimeout(timer) }
+}
+function publicData<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value, (key,v) =>
+    /ssid|token|secret|password|authorization|loginid/i.test(key) ? null : v))
+}
 const COOLDOWN_LOSSES = 2 // consecutive losses that trigger a cooldown
 const COOLDOWN_MS = 3 * 60 * 1000 // 3-minute per-asset cooldown
 const MOVERS_LOOKBACK = 15 // candles (~15 min) for top-movers ranking
@@ -36,10 +59,116 @@ const DERIV_MOVERS_BATCH = 5 // symbols per movers-refresh round (round-robin)
 
 // ═══════════════════════════ Trading Engine ═══════════════════════════════
 
+type PendingWrite = {path:string; body:string; id?:string; resolve:(ok:boolean)=>void}
+const ledgerPaths = new Set(['/signals','/trades','/trades/settle'])
+
+// The single engine owns this file alongside the SQLite DB. Config and tokens never enter it.
+function journalPath() {
+  const url=process.env.DATABASE_URL
+  if (!url?.startsWith('file:')) throw Error('Local SQLite required')
+  const db=url.slice(5).split('?')[0]
+  if (!db || db===':memory:') throw Error('Persistent SQLite required')
+  return resolve('prisma',db)+'.receipts.json'
+}
+
+function loadJournal():PendingWrite[] {
+  let raw:string
+  try { raw=readFileSync(journalPath(),'utf8') }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code==='ENOENT') return []
+    throw err
+  }
+  const parsed=JSON.parse(raw)
+  if (parsed.version!==CODE_VERSION || !Array.isArray(parsed.writes)) throw Error('Invalid receipt journal')
+  return parsed.writes.map((item:{path:string;body:string})=>{
+    if (!ledgerPaths.has(item.path) || typeof item.body!=='string') throw Error('Invalid destination')
+    const body=JSON.parse(item.body)
+    if (!body || typeof body!=='object' || Array.isArray(body)) throw Error('Invalid receipt body')
+    const id=body.id
+    const reset=item.path==='/trades' && body.action==='resetSimulation' && Object.keys(body).length===1
+    if (!reset && (typeof id!=='string' ||
+        (item.path==='/signals' ? !id.startsWith(CODE_VERSION+':') : !/^sim-[a-zA-Z0-9-]{1,90}$/.test(id))))
+      throw Error('Invalid receipt identity')
+    return {path:item.path,body:item.body,id,resolve:()=>{}}
+  })
+}
+
+function saveJournal(queue:PendingWrite[]) {
+  const file=journalPath()
+  const writes=queue.filter(item=>ledgerPaths.has(item.path)).map(({path,body})=>({path,body}))
+  const temp=file+'.'+randomUUID()+'.tmp'
+  try {
+    const fd=openSync(temp,'wx',0o600)
+    try {
+      writeFileSync(fd,JSON.stringify({version:CODE_VERSION,writes}))
+      fsyncSync(fd)
+    } finally { closeSync(fd) }
+    renameSync(temp,file)
+    const dir=openSync(dirname(file),'r')
+    try { fsyncSync(dir) } finally { closeSync(dir) }
+  } catch (error) {
+    try { unlinkSync(temp) } catch { /* renamed or never created */ }
+    throw error
+  }
+}
+
+function orderIdentity(trade:TradeRecord) {
+  return {...DEMO_LEDGER,id:trade.id,requestId:trade.requestId,source:trade.source,
+    asset:trade.asset,direction:trade.direction,signalId:trade.signalId??null,
+    expirySeconds:trade.expirySeconds,openTime:trade.openTime,expiresAt:trade.expiresAt}
+}
+
 class TradingEngine {
   io: Server | null = null
   mode: 'disconnected' | 'live' | 'simulation' | 'deriv' = 'disconnected'
-  config: BotConfig = { ...DEFAULT_CONFIG }
+  config: BotConfig = { ...DEFAULT_CONFIG, adaptiveThresholds:false }
+  private quotes = new Map<string, {time:number; price:number}[]>()
+  private recordQuote(asset:string,price:number,time:number) {
+    if (!this.assets.has(asset) || !Number.isFinite(time) || !Number.isFinite(price) ||
+        price <= 0 || time > Date.now() || Date.now()-time > 5000) return false
+    const history = this.quotes.get(asset) ?? []
+    if (history.length && time < history[history.length-1].time) return false
+    history.push({time,price})
+    if (history.length > 900) history.shift()
+    this.quotes.set(asset,history)
+    return true
+  }
+  private settingsEpoch=0
+  settingsBusy=false
+  private settingsReady=false
+  async waitForSettings():Promise<boolean>{
+    for(let i=0;i<80&&!this.settingsReady;i++)await sleep(50)
+    return this.settingsReady
+  }
+  private resetSource() {
+    this.settingsEpoch++
+    if (this.botRunning) this.stopBot('Source changed')
+    this.config.autoTrade = false
+    this.config.ssid=null;this.config.derivToken=null;this.derivToken=null
+    this.lastScanBoundary = 0
+    this.nextEntryAt = 0
+    this.config.demoMode = true
+    this.accountType = 'demo'
+    this.balances = {demo:null, real:null}
+    this.pendingSignals = []
+    // Do not reuse signals from another feed instance in the same M1 slot.
+    for (const key of this.receipts.keys()) this.restored.add(key)
+    this.receipts.clear()
+    this.receiptWrites.clear()
+    this.signals = []
+    this.quotes.clear()
+    this.adaptive.clear()
+    this.cooldownUntil.clear()
+    this.consecLosses.clear()
+    this.cooldownLogged.clear()
+    this.priceEmitAt.clear()
+    this.botStats = {wins:0, losses:0, draws:0, profit:0, trades:0, sessionStart:0}
+    this.broadcast('trades:list',[])
+    this.mgSteps.clear()
+    this.logs = []
+    this.backfillRequests.clear()
+    this.broadcast('signals:list',[])
+  }
   candles = new CandleManager(MAX_CANDLES)
   assets = new Map<string, AssetInfo>()
   po = new PocketOptionClient()
@@ -83,6 +212,13 @@ class TradingEngine {
   dayProfit = 0
   dayLimitHit: 'loss' | 'target' | null = null
   private lastScanBoundary = 0
+  private deferredScan?: {
+    boundary: number
+    epoch: number
+    source: 'live' | 'deriv'
+    expiry: number
+    assets: Set<string>
+  }
   private nextEntryAt = 0
   requestId = Math.floor(Math.random() * 100000)
   tradeIdCounter = 0
@@ -110,10 +246,11 @@ class TradingEngine {
 
   // ─── Assets ────────────────────────────────────────────────────────────
   initAssets() {
+    this.assets.clear()
     for (const a of ASSET_UNIVERSE) {
       this.assets.set(a.asset, {
         asset: a.asset, name: a.name, category: a.category,
-        payout: a.payout, open: true, price: a.basePrice,
+        payout: this.mode === 'simulation' ? a.payout : 0, open: true,
       })
     }
   }
@@ -128,7 +265,7 @@ class TradingEngine {
         asset: def.symbol,
         name: def.name,
         category: def.category,
-        payout: 92,
+        payout: 0,
         open,
         digits: def.digits,
         closedReason: open ? undefined : weekend
@@ -177,12 +314,12 @@ class TradingEngine {
         const open = typeof item.isavailable === 'number' ? item.isavailable === 1
           : typeof item.open === 'boolean' ? item.open : undefined
         if (info) {
-          if (payout) info.payout = payout
+          if (payout !== undefined) info.payout = Number.isFinite(payout) && payout > 0 && payout <= 100 ? payout : 0
           if (open !== undefined) info.open = open
         } else if (assetCategory(sym) || payout) {
           this.assets.set(sym, {
             asset: sym, name: assetName(sym), category: (assetCategory(sym) as AssetInfo['category']) ?? 'otc',
-            payout: payout ?? DEFAULT_PAYOUT, open: open ?? true,
+            payout: payout && payout > 0 && payout <= 100 ? payout : 0, open: open ?? true,
           })
         }
       } catch { /* skip malformed entry */ }
@@ -198,52 +335,66 @@ class TradingEngine {
   }
 
   payoutOf(asset: string): number {
-    return this.assets.get(asset)?.payout ?? DEFAULT_PAYOUT
+    return this.assets.get(asset)?.payout ?? 0
   }
 
   // ─── Live mode wiring ──────────────────────────────────────────────────
   wireLive() {
     this.po.on('log', (msg: string) => this.log(`[LIVE] ${msg}`))
+    this.po.on('status', status=>{if(status?.phase==='error')this.config.ssid=null;this.broadcast('po:status',status)})
     this.po.on('auth', (account) => {
+      if(account!=='demo'){
+        this.po.close('non-demo account rejected')
+        this.broadcast('po:status',{phase:'error',error:'Only read-only DEMO data is supported in this test release'})
+        return
+      }
       this.mode = 'live'
       this.accountType = account
       this.log(`Authenticated — ${account.toUpperCase()} account`)
-      this.po.changeBalance(this.config.demoMode ? 'demo' : 'real')
+      this.config.demoMode = account === 'demo'
       this.broadcast('state', this.snapshot())
+      this.po.changeSymbol(this.chartAsset,60)
+      this.backfill(this.chartAsset,MAX_CANDLES)
     })
     this.po.on('authFail', (reason) => {
-      this.log(`Auth failed: ${reason}`)
+      this.log('Authentication failed')
       this.broadcast('state', this.snapshot())
     })
     this.po.on('balance', (balance: number, isDemo: boolean) => {
+      if (this.mode!=='live'||!this.po.isAuthenticated||!Number.isFinite(balance)||balance<0)return
       if (isDemo) this.balances.demo = balance
       else this.balances.real = balance
       this.broadcast('balance', this.balanceSnapshot())
     })
-    this.po.on('tick', (asset: string, price: number) => {
+    this.po.on('tick', (asset: string, price: number, epoch: number) => {
+      if (this.mode !== 'live' || !this.recordQuote(asset,price,epoch*1000)) return
       const info = this.assets.get(asset)
       if (info) info.price = price
-      this.candles.tick(asset, price)
+      this.candles.tick(asset, price, epoch*1000, 'broker')
       this.throttledPriceEmit(asset, price)
     })
     this.po.on('candles', (asset: string, data: [number, number, number, number, number][]) => {
+      if (this.mode !== 'live' || !this.assets.has(asset)) return
       const before = this.candles.count(asset)
-      this.candles.mergeHistory(asset, data)
+      this.candles.mergeHistory(asset, data, true)
       this.resolveBackfill(asset)
       if (this.candles.count(asset) !== before || before === 0) {
         if (this.chartAsset === asset) this.emitCandles(asset, 400)
       }
     })
-    this.po.on('assets', (payload) => this.ingestUpdateAssets(payload))
+    this.po.on('assets', (payload) => { if (this.mode === 'live') this.ingestUpdateAssets(payload) })
     this.po.on('orderOpened', (data) => this.onOrderOpened(data))
     this.po.on('orderFailed', (data) => {
-      this.log(`Order failed: ${JSON.stringify(data).slice(0, 200)}`)
-      this.broadcast('trade:failed', data)
+      this.log('Broker order rejected')
+      this.broadcast('trade:failed', {error:'Rejected'})
     })
     this.po.on('closed', (reason) => {
       if (this.mode === 'live') {
         this.mode = 'disconnected'
-        this.log(`Live connection closed (${reason})`)
+        this.resetSource()
+        this.candles = new CandleManager(MAX_CANDLES)
+        this.wireCandleClose()
+        this.initAssets()
         if (this.botRunning) this.stopBot('Connection lost')
         this.broadcast('state', this.snapshot())
       }
@@ -253,9 +404,10 @@ class TradingEngine {
   // ─── Simulation mode wiring ─────────────────────────────────────────────
   wireSim() {
     this.sim.onTick = (asset, price) => {
+      if (this.mode !== 'simulation' || !this.recordQuote(asset,price,Date.now())) return
       const info = this.assets.get(asset)
       if (info) info.price = price
-      this.candles.tick(asset, price)
+      this.candles.tick(asset, price, Date.now(), 'simulation')
       this.throttledPriceEmit(asset, price)
     }
     // v7: notify clients when a candle closes so the chart stays gap-free
@@ -291,10 +443,12 @@ class TradingEngine {
       }
     })
     this.deriv.on('authOk', (account) => {
+      if (this.mode !== 'deriv') return
+      this.config.demoMode = account.isVirtual
       this.derivAuthorized = true
       this.accountType = account.isVirtual ? 'demo' : 'real'
       this.balances[this.accountType] = account.balance
-      this.log(`🔑 Deriv ${account.isVirtual ? 'DEMO (virtual)' : 'REAL'} account connected: ${account.loginid} · ${account.currency} ${account.balance.toFixed(2)}`)
+      this.log('Deriv account connected for data only')
       this.broadcast('state', this.snapshot())
       this.broadcast('balance', this.balanceSnapshot())
     })
@@ -303,16 +457,17 @@ class TradingEngine {
       this.broadcast('state', this.snapshot())
     })
     this.deriv.on('balance', (balance: number) => {
+      if(this.mode!=='deriv'||!this.derivAuthorized||!Number.isFinite(balance)||balance<0)return
       this.balances[this.accountType] = balance
       this.broadcast('balance', this.balanceSnapshot())
     })
     this.deriv.on('candles', (symbol: string, candles: Candle[]) => {
-      if (!candles?.length) return
+      if (this.mode !== 'deriv' || !this.assets.has(symbol) || !candles?.length) return
       const before = this.candles.count(symbol)
-      this.candles.mergeCandles(symbol, candles)
+      this.candles.mergeCandles(symbol, candles, true)
       const info = this.assets.get(symbol)
       if (info) {
-        info.price = candles[candles.length - 1].close
+        info.price = this.candles.formingCandle(symbol)?.close
         // staleness detection: market may be closed despite the static calendar
         const ageSec = Date.now() / 1000 - candles[candles.length - 1].time
         if (ageSec > 180 && info.open) {
@@ -326,26 +481,30 @@ class TradingEngine {
         else this.broadcast('candle:forming', { asset: symbol, candle: this.candles.formingCandle(symbol) ?? null })
       }
     })
-    this.deriv.on('tick', (symbol: string, price: number) => {
+    this.deriv.on('tick', (symbol: string, price: number, epoch: number) => {
+      if (this.mode !== 'deriv' || !this.recordQuote(symbol,price,epoch*1000)) return
       const info = this.assets.get(symbol)
       if (info) info.price = price
       this.throttledPriceEmit(symbol, price)
     })
     this.deriv.on('buyOk', (localId: string, contract: { contractId: number; buyPrice: number; payout: number }) => {
-      const trade = this.trades.find(t => t.id === localId)
-      if (!trade) return
+      const trade = this.trades.find(t => t.market === "deriv" && t.lifecycle === "REQUESTED" && t.id === localId)
+      if (!trade || !Number.isSafeInteger(contract.contractId) || contract.contractId <= 0) return
+      trade.lifecycle = 'ACKED'
       trade.requestId = String(contract.contractId)
       const realPayout = contract.payout > 0 && contract.buyPrice > 0
         ? Math.round(((contract.payout - contract.buyPrice) / contract.buyPrice) * 100)
         : trade.payout
       if (realPayout > 0) trade.payout = Math.min(200, realPayout)
+      trade.lifecycle = 'OPEN'
       this.log(`✅ Deriv contract confirmed: #${contract.contractId} · ${trade.asset} ${trade.direction.toUpperCase()} · payout ${trade.payout}%`)
       this.broadcast('trade:opened', trade)
     })
     this.deriv.on('buyFail', (localId: string, reason: string) => {
-      const idx = this.trades.findIndex(t => t.id === localId && t.status === 'open')
+      const idx = this.trades.findIndex(t => t.market === "deriv" && t.id === localId && t.status === 'open')
       if (idx >= 0) {
         const trade = this.trades[idx]
+        trade.lifecycle = 'REJECTED'
         this.trades.splice(idx, 1)
         this.log(`❌ Deriv buy failed (${trade.asset}): ${reason.slice(0, 160)}`)
         this.broadcast('trade:failed', { id: localId, reason })
@@ -355,7 +514,12 @@ class TradingEngine {
     this.deriv.on('contract', (state) => this.onDerivContract(state))
     this.deriv.on('closed', (reason: string) => {
       if (this.mode !== 'deriv' || this.deriv.connected) return
-      this.log(`Deriv connection lost (${reason}) — reconnecting…`)
+      this.derivAuthorized = false
+      this.resetSource()
+      this.candles = new CandleManager(MAX_CANDLES)
+      this.wireCandleClose()
+      this.initDerivAssets()
+      this.log('Deriv connection lost')
       if (this.botRunning) this.stopBot('Deriv connection lost')
       this.broadcast('state', this.snapshot())
     })
@@ -365,6 +529,8 @@ class TradingEngine {
    *  token optional: without one → free live data + paper trading;
    *  with token → real demo/real trading on the user's Deriv account. */
   connectDeriv(token?: string) {
+    if (this.trades.some(t=>t.status === 'open')) return
+    this.resetSource()
     this.po.close('switching to deriv')
     this.sim.stop()
     this.stopDerivLoops()
@@ -374,7 +540,7 @@ class TradingEngine {
     this.derivAuthorized = false
     this.derivToken = token?.trim() || null
     this.derivSymbolsOk = 0
-    this.trades = this.trades.filter(t => t.status !== 'open')
+    // No foreign trade records are imported.
     this.initDerivAssets()
     // default selection: always-open symbols on weekends, majors on weekdays
     const prefer = isFxWeekendNow()
@@ -411,8 +577,11 @@ class TradingEngine {
       for (let i = 0; i < DERIV_MOVERS_BATCH; i++) {
         const def = available[this.derivMoversCursor % available.length]
         this.derivMoversCursor++
-        if (def && this.candles.count(def.symbol) < 20) {
-          this.deriv.pollSymbol(def.symbol).catch(() => {})
+        if (def) {
+          const manager = this.candles
+          this.deriv.snapshotCandles(def.symbol,MOVERS_LOOKBACK+3).then(cs=>{
+            if (manager === this.candles) manager.mergeCandles(def.symbol,cs,true)
+          }).catch(() => {})
         }
       }
       this.computeMovers()
@@ -440,13 +609,14 @@ class TradingEngine {
     contractId: number; isSold: boolean; status?: string; profit: number
     payout: number; buyPrice: number; entrySpot?: number; exitTick?: number
   }) {
-    const trade = this.trades.find(t => t.requestId === String(state.contractId))
+    const trade = this.trades.find(t => t.market === "deriv" && t.lifecycle === "OPEN" && t.requestId === String(state.contractId))
     if (!trade || trade.status !== 'open') return
-    if (!state.isSold) return
+    if (!state.isSold || !Number.isFinite(state.profit) || !Number.isFinite(state.exitTick) || !(state.exitTick! > 0)) return
+    trade.lifecycle = 'SETTLED'
     // settle with REAL Deriv contract outcome
     trade.status = state.profit > 0 ? 'win' : state.profit < 0 ? 'loss' : 'draw'
     trade.profit = Math.round(state.profit * 100) / 100
-    trade.closePrice = state.exitTick ?? state.entrySpot ?? trade.openPrice
+    trade.closePrice = state.exitTick
     this.settleDerivTrade(trade)
   }
 
@@ -493,9 +663,9 @@ class TradingEngine {
       closePrice: trade.closePrice, closeTime: new Date(trade.closeTime).toISOString(),
     }).catch(() => {})
     if (this.botRunning) {
-      if (this.botStats.profit <= -Math.abs(this.config.stopLoss)) {
+      if (this.botStats.profit <= -Math.abs(this.config.stopLoss) && this.config.stopLoss > 0) {
         this.stopBot(`Stop-loss hit (${this.botStats.profit}$)`)
-      } else if (this.botStats.profit >= Math.abs(this.config.takeProfit)) {
+      } else if (this.botStats.profit >= Math.abs(this.config.takeProfit) && this.config.takeProfit > 0) {
         this.stopBot(`Take-profit reached (+${this.botStats.profit}$)`)
       } else if (this.botStats.trades >= this.config.maxTrades) {
         this.stopBot('Max trades reached')
@@ -510,10 +680,11 @@ class TradingEngine {
 
   startSimulation() {
     if (this.mode === 'simulation') return
+    this.resetSource()
     this.po.close('switching to simulation')
     this.disconnectDeriv()
     this.mode = 'simulation'
-    this.accountType = this.config.demoMode ? 'demo' : 'real'
+    this.accountType = 'demo'
     this.candles = new CandleManager(MAX_CANDLES)
     this.wireCandleClose()
     this.initAssets()
@@ -524,26 +695,34 @@ class TradingEngine {
     this.sim.start()
     // seed history for all assets
     for (const a of this.assets.keys()) {
-      const hist = this.sim.history(a, a === this.chartAsset ? MAX_CANDLES : SCAN_CANDLES)
-      this.candles.seed(a, hist)
+      this.seedSimulation(a)
     }
+    this.broadcast('trades:list',this.trades.slice(-100))
     this.log('Simulation started — synthetic market feed active')
     this.broadcast('state', this.snapshot())
     this.emitCandles(this.chartAsset, 400)
     this.broadcast('balance', this.balanceSnapshot())
   }
 
+  private seedSimulation(asset:string) {
+    const at = Date.now()
+    this.candles.seed(asset, this.sim.history(asset, MAX_CANDLES, true, at), at)
+  }
+
   /** Reset simulated account balances to the $10,000 demo / $1,000 real defaults. */
   resetSimBalance() {
-    if (this.mode !== 'simulation' && !(this.mode === 'deriv' && !this.derivAuthorized)) return
+    if (this.mode !== 'simulation' || this.trades.some(t=>t.status==='open')) return
     this.simBalance = { demo: 10000, real: 1000 }
-    this.log('Paper balance reset — demo $10,000 / real $1,000')
+    this.log('Simulation balance reset')
     this.broadcast('balance', this.balanceSnapshot())
     this.broadcast('stats', this.statsSnapshot())
   }
 
   // ─── Connection control ─────────────────────────────────────────────────
-  connectLive(ssid: string, region: string) {
+  connectLive(ssid: string, region: string):boolean {
+    if (!PocketOptionClient.validAuthFrame(ssid)||this.trades.some(t=>t.status === 'open')) return false
+    this.resetSource()
+    this.mode = 'disconnected'
     this.sim.stop()
     this.disconnectDeriv()
     this.candles = new CandleManager(MAX_CANDLES)
@@ -555,9 +734,10 @@ class TradingEngine {
     this.config.serverRegion = region
     ;(this.config as any).lastPlatform = 'po'
     ;(this.config as any).derivToken = null
-    this.po.connect(ssid, region)
+    const accepted=this.po.connect(ssid, region)
     this.broadcast('state', this.snapshot())
-    this.saveConfig()
+    void this.saveConfig().then(ok=>{if(!ok)this.log('Connection preferences not saved')})
+    return accepted
   }
 
   /** Reset the scan selection when it references symbols from another platform. */
@@ -569,38 +749,22 @@ class TradingEngine {
   }
 
   disconnect() {
+    if (this.trades.some(t=>t.status==='open')) { this.stopBot('Pending simulation settlement'); return }
+    this.resetSource()
+    this.candles = new CandleManager(MAX_CANDLES)
+    this.wireCandleClose()
     this.po.close('user disconnect')
     this.sim.stop()
     this.disconnectDeriv()
     this.mode = 'disconnected'
-    if (this.botRunning) this.stopBot('Disconnected')
+    this.initAssets()
     this.log('Disconnected')
     this.broadcast('state', this.snapshot())
   }
 
   setAccount(account: 'demo' | 'real') {
-    if (this.mode === 'deriv') {
-      if (!this.derivAuthorized) {
-        this.log('Deriv paper mode: connect an API token to switch between demo/real accounts')
-        this.broadcast('balance', this.balanceSnapshot())
-        return
-      }
-      // Deriv: the token is bound to ONE account — switching is informational
-      const virtual = !!this.deriv.account?.isVirtual
-      const requested = account === 'demo'
-      if (virtual !== requested) {
-        this.log(`This Deriv API token belongs to a ${virtual ? 'DEMO (virtual)' : 'REAL'} account — paste the other account's token to switch`)
-        this.broadcast('balance', this.balanceSnapshot())
-        return
-      }
-    }
-    this.accountType = account
-    this.config.demoMode = account === 'demo'
-    if (this.mode === 'live') this.po.changeBalance(account)
-    this.log(`Switched to ${account.toUpperCase()} account`)
-    this.broadcast('balance', this.balanceSnapshot())
-    this.broadcast('state', this.snapshot())
-    this.saveConfig()
+    // A UI toggle cannot confirm a broker account.
+    if (account !== this.accountType) this.log('Account switching locked')
   }
 
   // ─── Chart subscription ────────────────────────────────────────────────
@@ -613,7 +777,7 @@ class TradingEngine {
       this.backfill(asset, MAX_CANDLES)
     } else if (this.mode === 'simulation') {
       if (this.candles.count(asset) < SCAN_CANDLES) {
-        this.candles.seed(asset, this.sim.history(asset, MAX_CANDLES))
+        this.seedSimulation(asset)
       }
     } else if (this.mode === 'deriv') {
       if (prev && prev !== asset) this.deriv.unwatch(prev)
@@ -625,40 +789,53 @@ class TradingEngine {
   }
 
   // ─── Live candle backfill (chunked load_history_period) ────────────────
-  private backfillRequests = new Map<string, { target: number; pending: boolean }>()
+  private backfillRequests=new Map<string,{target:number;pending:boolean;attempts:number;lastCount:number;oldest:number;deadline:number;retryAfter:number}>()
 
-  backfill(asset: string, target: number) {
-    if (this.mode !== 'live') return
-    const current = this.candles.count(asset)
-    if (current >= target) return
-    const state = this.backfillRequests.get(asset) ?? { target, pending: false }
-    state.target = Math.max(state.target, target)
-    if (state.pending) { this.backfillRequests.set(asset, state); return }
-    state.pending = true
-    this.backfillRequests.set(asset, state)
-    const nowTs = Math.floor(Date.now() / 1000)
-    const oldest = this.candles.oldestTs(asset) ?? nowTs
-    const offset = Math.min(7200, (oldest - (nowTs - target * 60)) * 60 + 720)
-    this.po.loadHistory(asset, oldest, Math.max(600, offset), 60)
-    this.log(`Backfilling ${asset}: ${current}/${target} candles…`)
+  private recentHistory(asset:string) {
+    const rows=this.candles.analysisWindow(asset)
+    return rows.at(-1)?.time === Math.floor(Date.now()/60000)*60-60 ? rows : []
   }
 
-  private resolveBackfill(asset: string) {
-    const state = this.backfillRequests.get(asset)
-    if (!state) return
-    const count = this.candles.count(asset)
-    if (count >= Math.min(state.target, MAX_CANDLES)) {
-      state.pending = false
-      this.backfillRequests.delete(asset)
-      this.log(`${asset}: ${count} candles loaded`)
-      if (this.chartAsset === asset) this.emitCandles(asset, 400)
+  backfill(asset:string,target:number){
+    if(this.mode!=='live'||!this.po.connected||!this.po.isAuthenticated||!this.assets.has(asset))return
+    const count=this.recentHistory(asset).length,now=Date.now()
+    target=Math.min(MAX_CANDLES,Math.max(120,target))
+    if(count>=target){this.backfillRequests.delete(asset);return}
+    const prior=this.backfillRequests.get(asset)
+    if(prior?.pending){
+      prior.target=Math.max(prior.target,target)
+      if(now<prior.deadline)return
+      prior.pending=false;prior.retryAfter=now+30000
+      this.log('History response timed out; retry deferred')
       return
     }
-    // continue backfilling from the oldest candle
-    const oldest = this.candles.oldestTs(asset)
-    if (oldest) {
-      this.po.loadHistory(asset, oldest, 7200, 60)
+    if(prior&&now<prior.retryAfter)return
+    const state={target,pending:true,attempts:0,lastCount:count,oldest:0,deadline:0,retryAfter:0}
+    this.backfillRequests.set(asset,state)
+    this.sendBackfill(asset,state)
+  }
+
+  private sendBackfill(asset:string,state:{target:number;pending:boolean;attempts:number;lastCount:number;oldest:number;deadline:number;retryAfter:number}){
+    state.attempts++
+    const rows=this.recentHistory(asset)
+    state.lastCount=rows.length
+    state.oldest=rows[0]?.time??Math.floor(Date.now()/1000)
+    state.deadline=Date.now()+15000
+    // Overlap one row so the preceding page can prove its trailing close.
+    this.po.loadHistory(asset,Math.min(state.oldest+60,Math.floor(Date.now()/1000)),7200,60)
+  }
+
+  private resolveBackfill(asset:string){
+    const state=this.backfillRequests.get(asset)
+    if(!state?.pending||this.mode!=='live'||!this.po.isAuthenticated)return
+    const rows=this.recentHistory(asset),count=rows.length,oldest=rows[0]?.time
+    if(count>=state.target){this.backfillRequests.delete(asset);return}
+    if(state.attempts>=8||count<=state.lastCount||oldest==null||oldest>=state.oldest){
+      state.pending=false;state.retryAfter=Date.now()+30000
+      this.log('History response did not extend closed candles; retry deferred')
+      return
     }
+    this.sendBackfill(asset,state)
   }
 
   // ─── Price emit throttling ──────────────────────────────────────────────
@@ -669,7 +846,7 @@ class TradingEngine {
     if (now - last < 400) return
     if (asset === this.chartAsset || this.isScanAsset(asset)) {
       this.priceEmitAt.set(asset, now)
-      this.broadcast('price', { asset, price })
+      this.broadcast('price', { asset, price, source:this.mode, time:this.quotes.get(asset)?.at(-1)?.time })
     }
   }
 
@@ -680,14 +857,14 @@ class TradingEngine {
   // ─── Balance ────────────────────────────────────────────────────────────
   balanceSnapshot() {
     if (this.mode === 'deriv') {
-      // authorized → real Deriv balance; paper → sim balances against real data
+      // Market data without an authorized account has no account balance.
       const balance = this.derivAuthorized
         ? (this.balances[this.accountType] ?? this.deriv.account?.balance ?? 0)
-        : this.simBalance[this.accountType]
+        : 0
       return {
         balance, accountType: this.accountType, mode: this.mode,
-        demoBalance: this.derivAuthorized ? (this.accountType === 'demo' ? balance : null) : this.simBalance.demo,
-        realBalance: this.derivAuthorized ? (this.accountType === 'real' ? balance : null) : this.simBalance.real,
+        demoBalance: this.derivAuthorized ? (this.accountType === 'demo' ? balance : null) : null,
+        realBalance: this.derivAuthorized ? (this.accountType === 'real' ? balance : null) : null,
       }
     }
     const balance = this.mode === 'simulation'
@@ -696,13 +873,13 @@ class TradingEngine {
     return {
       balance, accountType: this.accountType, mode: this.mode,
       demoBalance: this.mode === 'simulation' ? this.simBalance.demo : this.balances.demo,
-      realBalance: this.mode === 'simulation' ? this.simBalance.real : this.balances.real,
+      realBalance: this.mode === 'simulation' ? null : this.balances.real,
     }
   }
 
   adjustSimBalance(delta: number) {
     if (this.mode === 'simulation' || (this.mode === 'deriv' && !this.derivAuthorized)) {
-      this.simBalance[this.accountType] = Math.max(0, this.simBalance[this.accountType] + delta)
+      this.simBalance[this.accountType] = Math.max(0,Math.round((this.simBalance[this.accountType] + delta)*100)/100)
       this.broadcast('balance', this.balanceSnapshot())
     }
   }
@@ -810,63 +987,100 @@ class TradingEngine {
     return parts ? Math.max(-1, Math.min(1, bias / Math.sqrt(parts))) : null
   }
 
+  private receipts = new Map<string,Signal>()
+  private receiptWrites = new Map<string,Promise<boolean>>()
+  private restored = new Set<string>()
+
   scanAsset(asset: string): Signal | null {
-    // deriv: never scan a closed market (stale candles = garbage signals)
+    if (!this.ledgerReady || this.settingsBusy || this.queueError) return null
+    if ((this.cooldownUntil.get(asset) ?? 0)>Date.now() || (this.config.newsFilter && redZone())) return null
+    if (this.mode === 'disconnected' || !this.assets.get(asset)?.open || (this.mode === 'deriv' && !this.deriv.connected)) return null
+    if(this.mode==='live'&&(!this.po.connected||!this.po.isAuthenticated))return null
     if (this.mode === 'deriv') {
       const info = this.assets.get(asset)
       if (!info?.open) return null
     }
     const window = this.candles.analysisWindow(asset)
-    if (window.length < 120) {
+    const last = window[window.length-1]
+    if (window.length < 120 || !last || last.time !== Math.floor(Date.now()/60000)*60-60) {
       if (this.mode === 'live') this.backfill(asset, SCAN_CANDLES)
       if (this.mode === 'deriv') this.deriv.watch(asset, true)
       return null
     }
+    if(this.mode==='live'){
+      const quote=this.quotes.get(asset)?.at(-1)
+      if(!quote||quote.time>Date.now()||Date.now()-quote.time>5000)return null
+    }
+    const boundary = (last.time+60)*1000
+    if (Date.now() >= boundary+this.config.expirySeconds*1000) return null
+    const id = signalReceiptId(this.mode,this.accountType,asset,boundary,this.config.expirySeconds)
+    if (this.restored.has(id)) return null
+    const prior=this.receipts.get(id)
+    if (prior) return prior.confidence >= this.effectiveThreshold(asset) ? prior : null
     const bias = this.newsBiasForAsset(asset)
-    // v9: feed the asset's realised bot win-rate into the edge gate — the
-    // engine stops trading pairs whose live results disprove the model
-    const ad = this.adaptive.get(asset)
-    const assetWinRate = ad && ad.trades >= 12 ? { wr: ad.wr, trades: ad.trades } : null
+
     const { signal } = analyze(window, asset, this.payoutOf(asset), {
       minConfidence: this.effectiveThreshold(asset),
       expirySeconds: this.config.expirySeconds,
       newsBias: bias,
       useNewsFilter: this.config.newsFilter,
-      assetWinRate,
+      asOfMs: (last.time + 60)*1000,
     })
+    if (signal) {
+      if (this.config.newsFilter && this.highImpactNews && signal.confidence < this.config.minConfidence+5) return null
+      signal.id = id
+      // Replay uses the decision boundary. Delivery must still be current
+      // after computation, including when a scan straddles a minute.
+      signal.createdAt = Date.now()
+      if (signal.createdAt < boundary || signal.createdAt >= Math.min(boundary+60000,signal.expiresAt)) return null
+      if (this.mode === 'live') {
+        const quote = this.quotes.get(asset)?.at(-1)
+        if (!quote || signal.createdAt - quote.time > 5000) return null
+      }
+      signal.provenance = {source:this.mode,mode:this.accountType,version:CODE_VERSION,expirySeconds:signal.expirySeconds,payoutVerified:false}
+      if (this.mode !== 'simulation') signal.payout = 0
+    }
     return signal
   }
 
-  registerSignal(signal: Signal) {
-    this.signals.push(signal)
-    if (this.signals.length > 100) this.signals.shift()
-    this.broadcast('signal', signal)
-    this.tg.notifySignal(signal)
-    // persist notable signals (indicators JSON carries the full v8 breakdown:
-    // component scores + reasons + regime + price — used by the trade-detail dialog)
-    if (signal.confidence >= 60) {
-      this.postToNext('/signals', {
-        asset: signal.asset, direction: signal.direction, confidence: signal.confidence,
-        expirySeconds: signal.expirySeconds,
-        indicators: JSON.stringify({
-          ...signal.components,
-          _reasons: signal.reasons,
-          _regime: signal.regime,
-          _price: signal.price,
-          _payout: signal.payout,
-        }),
-        acted: signal.acted,
-      }).catch(() => {})
+  registerSignal(signal:Signal) {
+    const provenance=signal.provenance
+    if (!provenance || this.receipts.has(signal.id)) return
+    for (const [id,prior] of this.receipts) {
+      if (prior.expiresAt <= Date.now()) {
+        this.receipts.delete(id)
+        this.receiptWrites.delete(id)
+      }
     }
+    this.receipts.set(signal.id,signal)
+    const write=this.postToNext('/signals',{
+      id:signal.id, market:provenance.source,accountMode:provenance.mode,engineVersion:provenance.version,
+      asset:signal.asset,direction:signal.direction,confidence:signal.confidence,expirySeconds:signal.expirySeconds,
+      price:signal.price,createdAt:signal.createdAt,entryAt:signal.entryAt,expiresAt:signal.expiresAt,
+      candleAt:signal.entryAt-60000,
+      indicators:JSON.stringify({...signal.components,_provenance:provenance,_reasons:signal.reasons,
+        _regime:signal.regime,_price:signal.price,_payout:signal.payout}),
+    })
+    this.receiptWrites.set(signal.id,write)
+    void write.then(ok=>{
+      if (ok && this.receipts.get(signal.id)===signal && Date.now()<signal.expiresAt) {
+        this.signals.push(signal)
+        if(this.signals.length>100) this.signals.shift()
+        this.broadcast('signal',signal)
+        this.tg.notifySignal(signal)
+      }
+    })
   }
 
+  receiptSaved(id:string) { return this.receiptWrites.get(id) }
+
   // ─── Daily risk manager ──────────────────────────────────────────────
-  // Tracks realized P/L for the current local day across ALL trades (bot +
+  // Tracks local simulation P/L by UTC settlement day across bot and
   // manual). When dailyStopLoss / dailyProfitTarget (config, $) is breached
   // the bot halts itself with a clear reason — protecting real accounts from
   // runaway sessions. 0 disables a limit.
   private ensureDayRolled() {
-    const key = new Date().toISOString().slice(0, 10)
+    const key = new Date(Date.now()).toISOString().slice(0, 10)
     if (key !== this.dayKey) {
       this.dayKey = key
       this.dayProfit = 0
@@ -876,14 +1090,8 @@ class TradingEngine {
 
   dailyPnl(): number {
     this.ensureDayRolled()
-    // recompute from settled trades opened today (robust across restarts)
-    const startOfDay = new Date(); startOfDay.setHours(0, 0, 0, 0)
-    let sum = 0
-    for (const t of this.trades) {
-      if (t.status !== 'open' && t.openTime >= startOfDay.getTime()) sum += t.profit
-    }
-    this.dayProfit = Math.round(sum * 100) / 100
-    return this.dayProfit
+    // Simulation only. Realized amounts are accumulated on settlement in UTC.
+    return this.mode === 'simulation' ? this.dayProfit : 0
   }
 
   private checkDailyLimits(): 'loss' | 'target' | null {
@@ -895,6 +1103,7 @@ class TradingEngine {
 
   // ─── Bot loop ───────────────────────────────────────────────────────────
   startBot() {
+    if (this.botRunning) return true
     if (this.mode === 'disconnected') {
       this.log('Cannot start bot: not connected')
       return false
@@ -909,7 +1118,7 @@ class TradingEngine {
     this.botRunning = true
     this.botStats = { wins: 0, losses: 0, draws: 0, profit: 0, trades: 0, sessionStart: Date.now() }
     this.pendingSignals = []
-    this.log('🤖 Auto-trade bot STARTED')
+    this.log(this.config.autoTrade ? 'Simulation auto-trade started' : 'Signal-only scan started')
     this.broadcast('bot:status', { running: true })
     this.tg.notifyBotStatus(true)
     if (!this.botTimer) {
@@ -920,6 +1129,7 @@ class TradingEngine {
 
   stopBot(reason?: string) {
     this.botRunning = false
+    this.deferredScan = undefined
     this.pendingSignals = []
     this.log(`🛑 Auto-trade bot STOPPED${reason ? ` — ${reason}` : ''}`)
     this.broadcast('bot:status', { running: false, reason })
@@ -933,7 +1143,7 @@ class TradingEngine {
   private botTick() {
     if (!this.botRunning) return
     const nowMs = Date.now()
-    const periodMs = this.config.expirySeconds * 1000
+    const periodMs = 60000
     const phaseMs = nowMs % periodMs
 
     // daily risk guard (cheap check every tick — catches manual trades too)
@@ -948,16 +1158,15 @@ class TradingEngine {
       return
     }
 
-    // scan phase — compute signals on the nearly-complete candle (3s window
-    // before the boundary; epoch-time based so timer drift can't skip it)
-    if (phaseMs >= periodMs - 3000) {
-      // next candle open = start of current period + one period (no ceil fudge)
-      const boundaryMs = Math.floor(nowMs / periodMs) * periodMs + periodMs
-      if (this.lastScanBoundary !== boundaryMs) {
+    // Allow initial rollover ticks, scan once per closed M1 boundary.
+    if (phaseMs >= 500 && phaseMs < 5000) {
+      const boundaryMs = Math.floor(nowMs / periodMs) * periodMs
+      if (this.ledgerReady && this.lastScanBoundary !== boundaryMs) {
         this.lastScanBoundary = boundaryMs
         this.runScan(boundaryMs)
       }
     }
+    this.finishDeferredScan(nowMs)
     // entry phase — execute pending signals once the boundary is reached
     if (this.nextEntryAt > 0 && nowMs >= this.nextEntryAt) {
       this.nextEntryAt = 0
@@ -971,7 +1180,40 @@ class TradingEngine {
     }
   }
 
+  private scanDataReady(asset:string, now:number) {
+    if (this.mode === 'live') {
+      const quote = this.quotes.get(asset)?.at(-1)
+      if (!quote || quote.time > now || now - quote.time > 5000) return false
+    }
+    return this.recentHistory(asset).length >= 120
+  }
+
+  // The existing one-second bot clock rechecks only missing inputs. Consume
+  // each pair before analysis, without issuing another history request.
+  private finishDeferredScan(now:number) {
+    const pending = this.deferredScan
+    if (!pending) return
+    if (!this.botRunning || this.config.autoTrade || this.settingsBusy ||
+        pending.epoch !== this.settingsEpoch || pending.source !== this.mode ||
+        pending.expiry !== this.config.expirySeconds || now < pending.boundary ||
+        now >= pending.boundary + Math.min(60,pending.expiry)*1000) {
+      this.deferredScan = undefined
+      return
+    }
+    for (const asset of pending.assets) {
+      if (!this.scanDataReady(asset,now)) continue
+      pending.assets.delete(asset)
+      if (!this.config.selectedAssets.includes(asset)) continue
+      const signal = this.scanAsset(asset)
+      if (signal && !signal.acted && signal.entryAt === pending.boundary && !this.receipts.has(signal.id)) {
+        this.registerSignal(signal)
+      }
+    }
+    if (!pending.assets.size) this.deferredScan = undefined
+  }
+
   private runScan(boundaryMs: number) {
+    this.deferredScan = undefined
     // red-zone guard: pause entries entirely around scheduled market shocks
     const rz = redZone()
     if (rz && this.config.newsFilter) {
@@ -990,19 +1232,28 @@ class TradingEngine {
     if (this.mode === 'live') {
       for (const a of this.config.selectedAssets) {
         const nowTs = Math.floor(Date.now() / 1000)
-        if (this.candles.count(a) < SCAN_CANDLES) this.backfill(a, SCAN_CANDLES)
+        // A short refresh covers normal rollover. Request deep history
+        // instead when the cache already had a gap before this minute.
+        const rows = this.candles.analysisWindow(a)
+        if (this.candles.count(a) < SCAN_CANDLES || rows.length < 120 ||
+            (rows.at(-1)?.time ?? 0) < boundaryMs/1000 - 120) this.backfill(a, SCAN_CANDLES)
         else this.po.loadHistory(a, nowTs, 300, 60)
       }
     }
     if (this.mode === 'deriv') {
       // make sure every scan asset is watched (chart + selection)
       for (const a of this.config.selectedAssets) {
-        if (!this.deriv.watchedSymbols.includes(a)) this.deriv.watch(a, this.candles.count(a) < SCAN_CANDLES)
+        if (this.recentHistory(a).length < 120) this.deriv.watch(a,true)
+        else if (!this.deriv.watchedSymbols.includes(a)) this.deriv.watch(a, this.candles.count(a) < SCAN_CANDLES)
       }
     }
     const newsBlock = this.config.newsFilter && this.highImpactNews
     if (newsBlock) {
       this.log('⚠ High-impact news window — raising confidence bar by +5% this cycle')
+    }
+    if ((this.mode === 'live' || this.mode === 'deriv') && !this.config.autoTrade && !this.settingsBusy) {
+      this.deferredScan = {boundary:boundaryMs, epoch:this.settingsEpoch, source:this.mode,
+        expiry:this.config.expirySeconds, assets:new Set()}
     }
     const found: Signal[] = []
     let bestAsset = '', bestConf = 0, bestDir: 'call' | 'put' = 'call', scanned = 0
@@ -1019,23 +1270,19 @@ class TradingEngine {
       } else if (this.cooldownLogged.has(asset)) {
         this.cooldownLogged.delete(asset) // cooldown over — allow future logging
       }
+      if (this.deferredScan && !this.scanDataReady(asset,Date.now())) {
+        this.deferredScan.assets.add(asset)
+        continue
+      }
       const signal = this.scanAsset(asset)
       if (signal) {
         if (newsBlock && signal.confidence < this.config.minConfidence + 5) continue
-        signal.entryAt = boundaryMs
-        signal.expiresAt = boundaryMs + this.config.expirySeconds * 1000
+        if (signal.entryAt !== boundaryMs || signal.acted) continue
         this.registerSignal(signal)
         found.push(signal)
       }
-      // track best confidence across scan for telemetry
-      const win = this.candles.analysisWindow(asset)
-      if (win.length >= 120) {
-        const res = analyze(win, asset, this.payoutOf(asset), {
-          minConfidence: 101, // never emit; we only read the score
-          expirySeconds: this.config.expirySeconds,
-        })
-        const conf = Math.min(95, Math.round(Math.abs(res.score) * 1.18))
-        if (conf > bestConf) { bestConf = conf; bestAsset = asset; bestDir = res.score > 0 ? 'call' : 'put' }
+      if (signal && signal.confidence > bestConf) {
+        bestAsset=asset; bestConf=signal.confidence; bestDir=signal.direction
       }
     }
     this.broadcast('scan', {
@@ -1043,9 +1290,9 @@ class TradingEngine {
       best: bestAsset ? { asset: bestAsset, confidence: bestConf, direction: bestDir } : null,
     })
     if (found.length) {
-      this.pendingSignals = found
-      this.nextEntryAt = boundaryMs
-      this.log(`Scan complete: ${found.length} signal(s) — ${found.map(s => `${s.asset} ${s.direction.toUpperCase()} ${s.confidence}%`).join(' | ')} · entering at ${new Date(boundaryMs).toLocaleTimeString([], { hour12: false })}`)
+      this.pendingSignals = this.config.autoTrade && this.mode === 'simulation' ? found : []
+      this.nextEntryAt = this.pendingSignals.length ? boundaryMs : 0
+      this.log('Scan complete, signals: ' + found.length)
     } else {
       this.pendingSignals = []
     }
@@ -1053,7 +1300,7 @@ class TradingEngine {
 
   private executePending() {
     if (!this.pendingSignals.length) return
-    if (!this.botRunning) { this.pendingSignals = []; return }
+    if (!this.botRunning || !this.config.autoTrade || this.mode !== 'simulation') { this.pendingSignals = []; return }
     const openCount = this.trades.filter(t => t.status === 'open').length
     let slots = this.config.maxConcurrent - openCount
     if (slots <= 0) {
@@ -1067,8 +1314,8 @@ class TradingEngine {
     }
     for (const sig of this.pendingSignals) {
       if (slots <= 0) break
-      if (Date.now() - sig.entryAt > 5000) continue // stale
-      this.placeTrade(sig.asset, sig.direction, this.botAmount(sig.asset, sig.confidence), sig.expirySeconds, 'bot', sig.confidence, sig)
+      if (Date.now() - sig.entryAt > 1500) continue // stale
+      if (!this.placeTrade(sig.asset, sig.direction, this.botAmount(sig.asset, sig.confidence), sig.expirySeconds, 'bot', sig.confidence, sig)) continue
       sig.acted = true
       slots--
     }
@@ -1094,28 +1341,39 @@ class TradingEngine {
 
   // ─── Trades ─────────────────────────────────────────────────────────────
   placeTrade(asset: string, direction: 'call' | 'put', amount: number, expirySeconds: number, source: 'bot' | 'manual', confidence = 0, signal?: Signal): TradeRecord | null {
-    if (this.mode === 'disconnected') {
-      this.log('Cannot trade: not connected')
-      return null
-    }
-    const price = this.candles.lastPrice(asset)
-    if (!isFinite(price)) {
-      this.log(`Cannot trade ${asset}: no price data`)
-      return null
-    }
-    if (this.currentBalance() < amount) {
-      this.log(`Insufficient balance for ${amount} trade`)
-      if (this.botRunning) this.stopBot('Insufficient balance')
-      return null
-    }
-    const requestId = ++this.requestId
+    // Broker submissions remain locked until an authenticated order ledger exists.
+    const now = Date.now()
+    if (!this.ledgerReady || this.settingsBusy || this.resetting || this.queueError || !this.config.autoTrade ||
+        this.mode !== 'simulation' || this.accountType !== 'demo' ||
+        !Number.isFinite(this.payoutOf(asset)) || this.payoutOf(asset)<=0 || this.payoutOf(asset)>100 ||
+        !this.assets.get(asset)?.open || !['call','put'].includes(direction) ||
+        !Number.isFinite(amount) || amount < 0.1 || amount > 1000 || Math.round(amount*100)/100!==amount ||
+        ![30,60,120,300].includes(expirySeconds) || this.checkDailyLimits() ||
+        (source === 'bot' && (!this.botRunning || !this.config.autoTrade || !signal))) return null
+    if (signal && (signal.acted || signal.provenance?.source !== this.mode ||
+        this.receipts.get(signal.id)!==signal || signal.direction!==direction || signal.asset!==asset ||
+        signal.expirySeconds!==expirySeconds || signal.confidence!==confidence ||
+        now < signal.entryAt || now - signal.entryAt > 1500 || now >= signal.expiresAt)) return null
+    const history = this.quotes.get(asset)
+    const quote = history?.[history.length-1]
+    if (!quote || quote.time>now || now-quote.time > 2000 || (signal && quote.time < signal.entryAt)) return null
+    const price = quote.price
+    const open = this.trades.filter(t=>t.status==='open')
+    const reserved = open.reduce((sum,t)=>sum+t.amount,0)
+    if (open.length >= this.config.maxConcurrent || reserved+amount > this.currentBalance() ||
+        this.trades.some(t=>t.asset===asset && now-t.openTime < 1000) ||
+        (this.config.dailyStopLoss > 0 && this.dailyPnl()-reserved-amount < -this.config.dailyStopLoss) ||
+        (source === 'bot' && (this.botStats.trades+open.length >= this.config.maxTrades ||
+          (this.config.stopLoss > 0 && this.botStats.profit-reserved-amount < -this.config.stopLoss)))) return null
+    const requestId = randomUUID()
     const trade: TradeRecord = {
-      id: `t-${Date.now()}-${++this.tradeIdCounter}`,
-      asset, direction, amount,
+      id:'sim-'+requestId, ...DEMO_LEDGER, signalId:signal?.id ?? null,
+      quoteAt:quote.time,expiresAt:now+expirySeconds*1000,
+      asset, direction, amount, lifecycle:'REQUESTED',
       payout: this.payoutOf(asset),
       expirySeconds,
       openPrice: price,
-      openTime: Date.now(),
+      openTime: now,
       status: 'open',
       profit: 0,
       confidence,
@@ -1126,40 +1384,29 @@ class TradingEngine {
       signal: signal ? { components: signal.components, reasons: signal.reasons, regime: signal.regime } : undefined,
     }
     this.trades.push(trade)
-    if (this.trades.length > 300) this.trades.shift()
-    this.broadcast('trade:opened', trade)
-    this.tg.notifyTradeOpened(trade)
-    this.postToNext('/trades', {
-      id: trade.id, asset, direction, amount, payout: trade.payout,
-      expirySeconds, openPrice: price, openTime: new Date(trade.openTime).toISOString(),
-      status: 'open', confidence, isDemo: trade.isDemo, requestId: trade.requestId, source,
-    }).catch(() => {})
-
-    if (this.mode === 'deriv') {
-      if (this.derivAuthorized) {
-        this.log(`📤 ${source === 'bot' ? 'BOT' : 'MANUAL'} ${direction.toUpperCase()} ${asset} $${amount} ${expirySeconds}s @ ${price} → Deriv contract`)
-        this.deriv.buyContract({ localId: trade.id, symbol: asset, direction, amount, expirySeconds })
-      } else {
-        this.log(`📤 ${source === 'bot' ? 'BOT' : 'MANUAL'} PAPER ${direction.toUpperCase()} ${asset} $${amount} ${expirySeconds}s @ ${price} (live data, simulated funds)`)
-      }
-    } else if (this.mode === 'live') {
-      this.po.openOrder({
-        asset, amount, action: direction,
-        isDemo: this.accountType === 'demo',
-        requestId, time: expirySeconds,
-      })
-      this.log(`📤 ${source === 'bot' ? 'BOT' : 'MANUAL'} ${direction.toUpperCase()} ${asset} $${amount} ${expirySeconds}s @ ${price}`)
-    } else {
-      this.log(`📤 ${source === 'bot' ? 'BOT' : 'MANUAL'} ${direction.toUpperCase()} ${asset} $${amount} ${expirySeconds}s @ ${price} (sim)`)
-      this.adjustSimBalance(-0) // stake deducted at settle for simplicity
+    if (signal) signal.acted = true
+    if (this.trades.length > 300) {
+      const settled = this.trades.findIndex(t=>t.status!=='open')
+      if (settled >= 0) this.trades.splice(settled,1)
     }
+    const saved=this.postToNext('/trades',{...trade,lifecycle:'OPEN'}).then(ok=>{
+      if (!ok) return false
+      trade.lifecycle='OPEN'
+      this.broadcast('trade:opened',trade)
+      this.tg.notifyTradeOpened(trade)
+      this.log('Simulation order recorded: '+trade.id)
+      if (signal) this.broadcast('signal:updated',signal)
+      return true
+    })
+    this.orderWrites.set(trade.id,saved)
+    void saved.finally(()=>this.orderWrites.delete(trade.id))
     return trade
   }
 
   private onOrderOpened(data: Record<string, unknown>) {
     // reconcile openPrice from server if provided
     const requestId = data.requestId != null ? String(data.requestId) : null
-    const trade = requestId ? this.trades.find(t => t.requestId === requestId && t.status === 'open') : null
+    const trade = requestId ? this.trades.find(t => t.market==='live' && t.requestId === requestId && t.status === 'open') : null
     if (trade) {
       const serverPrice = data.openPrice ?? data.price
       if (typeof serverPrice === 'number' && serverPrice > 0) trade.openPrice = serverPrice
@@ -1168,67 +1415,46 @@ class TradingEngine {
       this.broadcast('trade:opened', trade)
       this.log(`✅ Order confirmed by server: ${trade.asset} ${trade.direction.toUpperCase()} @ ${trade.openPrice}`)
     } else {
-      this.log(`Order opened (unknown): ${JSON.stringify(data).slice(0, 150)}`)
+      this.log('Ignored unknown broker acknowledgement')
     }
   }
 
+  private settling=new Set<string>()
+  private orderWrites=new Map<string,Promise<boolean>>()
+  orderSaved(id:string) { return this.orderWrites.get(id) }
   settleDueTrades() {
     const now = Date.now()
     for (const trade of this.trades) {
-      if (trade.status !== 'open') continue
-      // Deriv contracts with a real contract id settle via proposal_open_contract
-      // polling (server-side result) — skip time-based settlement for them
-      if (this.mode === 'deriv' && this.derivAuthorized && /^\d+$/.test(trade.requestId)) {
-        // safety: if the contract poll never settles it, fall back after +90s
-        if (now - (trade.openTime + trade.expirySeconds * 1000 + 1500) < 90000) continue
+      if (trade.status !== 'open' || trade.market !== 'simulation' || this.mode !== 'simulation' || trade.lifecycle !== 'OPEN') continue
+      const expiry = trade.openTime + trade.expirySeconds*1000
+      if (now < expiry || this.settling.has(trade.id)) continue
+      const quote = this.quotes.get(trade.asset)?.slice().reverse().find(q=>q.time <= expiry)
+      if (!quote || expiry-quote.time > 2000) {
+        trade.lifecycle = 'UNKNOWN'
+        trade.resolution='missing-expiry-quote'
+        void this.postToNext('/trades/settle',{...orderIdentity(trade),lifecycle:'UNKNOWN',resolution:trade.resolution})
+        this.broadcast('trade:updated',trade)
+        continue
       }
-      const due = trade.openTime + trade.expirySeconds * 1000 + 1500
-      if (now < due) continue
-      const settleTs = Math.floor((trade.openTime + trade.expirySeconds * 1000) / 1000)
-      // ── v9 ACCURATE SETTLEMENT PRICE ──
-      // The settle price must be the last tick AT/BEFORE the expiry moment:
-      // • Expiry on a minute boundary → the close of the candle that ENDED at
-      //   expiry, i.e. candleAt(settleTs - 1). (The pre-v9 code read
-      //   candleAt(settleTs).close — the candle that OPENS at expiry — settling
-      //   every trade against the price a full minute AFTER expiry.)
-      // • Mid-minute expiry (manual entries, 30s expiries) → the live price at
-      //   settlement time (≈ the expiry tick); late grace-settles fall back to
-      //   the containing candle's close.
-      let closePrice: number | undefined
-      if (settleTs % 60 === 0) {
-        closePrice = this.candles.candleAt(trade.asset, settleTs - 1)?.close
-        if (!isFinite(closePrice ?? NaN)) {
-          // boundary candle not rolled yet → forming candle close IS that price
-          closePrice = this.candles.lastPrice(trade.asset)
-        }
-      } else if (now - due < 4000) {
-        closePrice = this.candles.lastPrice(trade.asset)
-      } else {
-        closePrice = this.candles.candleAt(trade.asset, settleTs)?.close
-        if (!isFinite(closePrice ?? NaN)) closePrice = this.candles.lastPrice(trade.asset)
-      }
-      if (!isFinite(closePrice ?? NaN)) {
-        // no data yet — retry next tick (up to 60s grace)
-        if (now - due < 60000) continue
-        closePrice = trade.openPrice
-      }
-      this.settleTrade(trade, closePrice!)
+      this.settling.add(trade.id)
+      void this.settleTrade(trade,quote.price,quote.time).finally(()=>this.settling.delete(trade.id))
     }
   }
 
-  settleTrade(trade: TradeRecord, closePrice: number) {
-    if (trade.direction === 'call') {
-      trade.status = closePrice > trade.openPrice ? 'win' : closePrice < trade.openPrice ? 'loss' : 'draw'
-    } else {
-      trade.status = closePrice < trade.openPrice ? 'win' : closePrice > trade.openPrice ? 'loss' : 'draw'
-    }
-    trade.closePrice = closePrice
-    trade.closeTime = Date.now()
-    trade.profit = trade.status === 'win'
-      ? Math.round(trade.amount * trade.payout / 100 * 100) / 100
-      : trade.status === 'loss' ? -trade.amount : 0
-
-    if (this.mode === 'simulation' || (this.mode === 'deriv' && !this.derivAuthorized)) {
+  async settleTrade(trade:TradeRecord,closePrice:number,exitQuoteAt:number) {
+    if (this.mode !== 'simulation' || trade.market !== 'simulation' || trade.lifecycle !== 'OPEN' ||
+        trade.status !== 'open' || !Number.isFinite(closePrice) || closePrice<=0) return
+    const delta=(closePrice-trade.openPrice)*(trade.direction==='call'?1:-1)
+    const status=delta===0?'draw':delta>0?'win':'loss'
+    const profit=delta===0?0:delta>0?Math.round(trade.amount*trade.payout)/100:-trade.amount
+    const closeTime=trade.openTime+trade.expirySeconds*1000
+    const saved=await this.postToNext('/trades/settle',{...orderIdentity(trade),lifecycle:'SETTLED',status,profit,closePrice,exitQuoteAt,closeTime})
+    if (!saved) return
+    Object.assign(trade,{lifecycle:'SETTLED',profit,closePrice,exitQuoteAt,closeTime})
+    trade.status=status
+    this.ensureDayRolled()
+    if (new Date(closeTime).toISOString().slice(0,10)===this.dayKey) this.dayProfit = Math.round((this.dayProfit + trade.profit)*100)/100
+    if (this.mode === 'simulation') {
       // stake was not deducted upfront; net effect: -amount on loss, +payout on win
       this.adjustSimBalance(trade.status === 'win' ? trade.profit : trade.status === 'loss' ? -trade.amount : 0)
     }
@@ -1262,16 +1488,11 @@ class TradingEngine {
     this.tg.notifyTradeSettled(trade)
     const emoji = trade.status === 'win' ? '🟢' : trade.status === 'loss' ? '🔴' : '⚪'
     this.log(`${emoji} ${trade.asset} ${trade.direction.toUpperCase()} ${trade.status.toUpperCase()} ${trade.profit >= 0 ? '+' : ''}${trade.profit}$`)
-    this.postToNext('/trades/settle', {
-      id: trade.id, status: trade.status, profit: trade.profit,
-      closePrice, closeTime: new Date(trade.closeTime).toISOString(),
-    }).catch(() => {})
-
     // bot safety checks
     if (this.botRunning) {
-      if (this.botStats.profit <= -Math.abs(this.config.stopLoss)) {
+      if (this.botStats.profit <= -Math.abs(this.config.stopLoss) && this.config.stopLoss > 0) {
         this.stopBot(`Stop-loss hit (${this.botStats.profit}$)`)
-      } else if (this.botStats.profit >= Math.abs(this.config.takeProfit)) {
+      } else if (this.botStats.profit >= Math.abs(this.config.takeProfit) && this.config.takeProfit > 0) {
         this.stopBot(`Take-profit reached (+${this.botStats.profit}$)`)
       } else if (this.botStats.trades >= this.config.maxTrades) {
         this.stopBot('Max trades reached')
@@ -1280,7 +1501,7 @@ class TradingEngine {
   }
 
   statsSnapshot() {
-    const settled = this.trades.filter(t => t.status !== 'open')
+    const settled = this.trades.filter(t => t.market === this.mode && t.lifecycle==='SETTLED' && ['win','loss','draw'].includes(t.status))
     const wins = settled.filter(t => t.status === 'win').length
     const losses = settled.filter(t => t.status === 'loss').length
     const profit = Math.round(settled.reduce((a, t) => a + t.profit, 0) * 100) / 100
@@ -1289,7 +1510,7 @@ class TradingEngine {
       totalTrades: settled.length, wins, losses,
       winRate: wins + losses > 0 ? Math.round((wins / (wins + losses)) * 1000) / 10 : 0,
       profit, bot: botOnly,
-      openTrades: this.trades.filter(t => t.status === 'open').length,
+      openTrades: this.trades.filter(t => t.market===this.mode && t.status === 'open').length,
       daily: {
         pnl: this.dailyPnl(),
         stopLoss: this.config.dailyStopLoss,
@@ -1308,6 +1529,9 @@ class TradingEngine {
     for (const [asset, info] of this.assets) {
       const closed = this.candles.closedCandles(asset)
       if (closed.length < MOVERS_LOOKBACK + 2) continue
+      const latest = closed[closed.length-1].time
+      if (latest !== Math.floor(Date.now()/60000)*60-60 ||
+          latest - closed[closed.length-1-MOVERS_LOOKBACK].time !== MOVERS_LOOKBACK*60) continue
       const now = closed[closed.length - 1].close
       const then = closed[closed.length - 1 - MOVERS_LOOKBACK].close
       if (!isFinite(now) || !isFinite(then) || then === 0) continue
@@ -1328,7 +1552,7 @@ class TradingEngine {
   async refreshNews(force = false): Promise<void> {
     if (!force && this.newsUpdatedAt && Date.now() - this.newsUpdatedAt < 15 * 60 * 1000) return
     try {
-      const res = await fetch(`${NEXT_API}/news`, { method: 'GET' })
+      const res = await nextFetch(`${NEXT_API}/news`, { method: 'GET' })
       if (!res.ok) return
       const data = await res.json() as { bias?: Record<string, number>; highImpact?: boolean }
       if (data.bias) this.newsBias = data.bias
@@ -1344,14 +1568,22 @@ class TradingEngine {
     // config
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
-        const res = await fetch(`${NEXT_API}/config`)
+        const res = await nextFetch(`${NEXT_API}/config`)
         if (res.ok) {
           const data = await res.json() as Partial<BotConfig>
           if (data && typeof data === 'object' && Object.keys(data).length) {
-            this.config = { ...DEFAULT_CONFIG, ...data }
-            if (typeof this.config.selectedAssets === 'string') {
-              try { this.config.selectedAssets = JSON.parse(this.config.selectedAssets) } catch { this.config.selectedAssets = [] }
-            }
+            if (this.mode !== 'disconnected') break
+            // Historical credential fields are never reloaded. Invalid legacy settings
+            // are not silently used for analysis or simulated risk controls.
+            const safe={...data} as Record<string,unknown>
+            delete safe.ssid;delete safe.derivToken;delete safe.ok
+            safe.demoMode=true;safe.autoTrade=false;safe.adaptiveThresholds=false
+            const validated=validateSettings(safe,'storage')
+            if(validated){
+              if(typeof validated.selectedAssets==='string')validated.selectedAssets=JSON.parse(validated.selectedAssets)
+              this.config={...DEFAULT_CONFIG,...validated,demoMode:true,autoTrade:false,adaptiveThresholds:false}
+            } else this.log('Stored settings invalid; safe defaults retained')
+
           }
           break
         }
@@ -1359,58 +1591,10 @@ class TradingEngine {
         await sleep(3000)
       }
     }
-    // open trades from DB (resume settlement)
-    try {
-      const res = await fetch(`${NEXT_API}/trades?status=open&limit=50`)
-      if (res.ok) {
-        const data = await res.json() as { trades?: any[] }
-        for (const t of data.trades ?? []) {
-          this.trades.push({
-            id: t.id, asset: t.asset, direction: t.direction, amount: t.amount,
-            payout: t.payout, expirySeconds: t.expirySeconds, openPrice: t.openPrice ?? 0,
-            openTime: new Date(t.openTime).getTime(), status: 'open', profit: 0,
-            confidence: t.confidence ?? 0, isDemo: t.isDemo, requestId: t.requestId ?? '',
-            source: t.source === 'manual' ? 'manual' : 'bot',
-          })
-        }
-        if (this.trades.length) this.log(`Resumed ${this.trades.length} open trade(s) from database`)
-      }
-    } catch { /* ignore */ }
-    // v6: warm the adaptive thresholds from settled bot-trade history
-    try {
-      const res = await fetch(`${NEXT_API}/trades?status=settled&source=bot&limit=500`)
-      if (res.ok) {
-        const data = await res.json() as { trades?: any[] }
-        const seen = new Set(this.trades.map(t => t.id))
-        let loaded = 0
-        for (const t of (data.trades ?? []).slice().reverse()) {
-          if ((t.status !== 'win' && t.status !== 'loss') || seen.has(t.id)) continue
-          seen.add(t.id)
-          this.trades.push({
-            id: t.id, asset: t.asset, direction: t.direction === 'put' ? 'put' : 'call',
-            amount: t.amount ?? 1, payout: t.payout ?? 92, expirySeconds: t.expirySeconds ?? 60,
-            openPrice: t.openPrice ?? 0, closePrice: t.closePrice ?? 0,
-            openTime: new Date(t.openTime).getTime(), closeTime: t.closeTime ? new Date(t.closeTime).getTime() : undefined,
-            status: t.status, profit: t.profit ?? 0, confidence: t.confidence ?? 0,
-            isDemo: t.isDemo, requestId: t.requestId ?? '', source: 'bot',
-          })
-          loaded++
-        }
-        this.trades.sort((a, b) => a.openTime - b.openTime)
-        if (this.trades.length > 300) this.trades = this.trades.slice(-300)
-        if (loaded) this.log(`Adaptive memory: ${loaded} settled bot trades loaded from history`)
-        this.recomputeAdaptive('boot')
-      }
-    } catch { /* ignore */ }
-    // auto-reconnect: deriv (token or paper mode) takes priority over PO SSID
-    const derivToken = (this.config as any).derivToken
-    if (typeof derivToken === 'string' && derivToken.length >= 0 && (derivToken || (this.config as any).lastPlatform === 'deriv')) {
-      this.log(derivToken ? 'Found stored Deriv token — reconnecting…' : 'Restoring Deriv live-market mode (paper)…')
-      this.connectDeriv(derivToken || undefined)
-    } else if (this.config.ssid) {
-      this.log('Found stored SSID — reconnecting to Pocket Option…')
-      this.connectLive(this.config.ssid, this.config.serverRegion)
-    }
+    this.settingsReady=true
+    this.broadcast('config',this.config)
+    await this.restoreLedger()
+    // Broker connections require an explicit user action.
     // news
     this.refreshNews(true).catch(() => {})
     if (!this.newsTimer) {
@@ -1418,45 +1602,222 @@ class TradingEngine {
     }
   }
 
-  async saveConfig() {
-    const payload: Record<string, unknown> = { ...this.config }
-    payload.selectedAssets = JSON.stringify(this.config.selectedAssets)
-    await this.postToNext('/config', payload).catch(() => {})
+  async saveConfig(candidate=this.config):Promise<boolean> {
+    const payload:Record<string,unknown> = { ...candidate, selectedAssets:JSON.stringify(candidate.selectedAssets) }
+    // Manual explicit broker connect still works, but secrets are session-only.
+    // Existing legacy DB credentials are not returned or overwritten by this save.
+    delete payload.ssid;delete payload.derivToken
+    const validated=validateSettings(payload,'storage')
+    if(!validated)return false
+    try {
+      const response=await nextFetch(NEXT_API+'/config',{method:'PUT',
+        headers:{'Content-Type':'application/json'},body:JSON.stringify(validated)})
+      return response.ok&&confirmedSettings(validated,await response.json())
+    }catch{return false}
   }
 
-  private postQueue: Array<{ url: string; body: unknown; tries: number }> = []
-  private posting = false
-
-  async postToNext(path: string, body: unknown) {
-    this.postQueue.push({ url: `${NEXT_API}${path}`, body, tries: 0 })
-    this.drainQueue()
-  }
-
-  private async drainQueue() {
-    if (this.posting) return
-    this.posting = true
-    while (this.postQueue.length) {
-      const item = this.postQueue.shift()!
-      try {
-        const res = await fetch(item.url, {
-          method: item.url.endsWith('/config') ? 'PUT' : 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(item.body),
-        })
-        if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      } catch {
-        item.tries++
-        if (item.tries < 3) {
-          this.postQueue.push(item)
-          await sleep(2000 * item.tries)
+  async updateSettings(value:unknown):Promise<boolean> {
+    const patch=validateSettings(value,'socket',new Set(this.assets.keys()))
+    if(!patch||!Object.keys(patch).length||!this.settingsReady||this.settingsBusy||
+       (patch.autoTrade===true&&(this.mode!=='simulation'||this.accountType!=='demo'))) return false
+    const epoch=++this.settingsEpoch
+    this.deferredScan=undefined
+    this.settingsBusy=true
+    const candidate={...this.config,...patch,adaptiveThresholds:false,demoMode:true}
+    // Stop new simulated entries immediately on disable, even if saving fails.
+    if(patch.autoTrade===false){this.config.autoTrade=false;this.pendingSignals=[];this.broadcast('config',this.config)}
+    try{
+      if(!await this.saveConfig(candidate) || epoch!==this.settingsEpoch)return false
+      this.config=candidate
+      if('dailyStopLoss' in patch||'dailyProfitTarget' in patch)this.dayLimitHit=null
+      if(Array.isArray(patch.selectedAssets)&&this.mode==='deriv'){
+        for(const a of candidate.selectedAssets){
+          if(!this.deriv.watchedSymbols.includes(a))this.deriv.watch(a,this.candles.count(a)<SCAN_CANDLES)
         }
       }
+      this.broadcast('config',this.config)
+      return true
+    }finally{this.settingsBusy=false}
+  }
+
+  private ledgerReady=false
+  private recovering=false
+  private resetting=false
+  private queueError:string|null=null
+  private postQueue:PendingWrite[]=[]
+  private journalLoaded=false
+  private posting=false
+  private retryTimer:ReturnType<typeof setTimeout>|null=null
+  ledgerState() {
+    return {ready:this.ledgerReady,queued:this.postQueue.length,error:this.queueError,
+      reserved:this.trades.filter(t=>t.status==='open').reduce((sum,t)=>sum+t.amount,0),
+      unresolved:this.trades.filter(t=>t.lifecycle==='UNKNOWN').map(t=>({id:t.id,amount:t.amount,reason:t.resolution}))}
+  }
+
+  async restoreLedger() {
+    if(this.recovering || this.ledgerReady) return
+    this.recovering=true
+    try {
+      // Complete already-recorded decisions BEFORE converting interrupted OPENs to UNKNOWN.
+      if (!this.journalLoaded) {
+        const pending=loadJournal()
+        this.postQueue.unshift(...pending)
+        this.journalLoaded=true
+      }
+      if(this.postQueue.length) await this.drainQueue()
+      if(this.postQueue.some(item=>ledgerPaths.has(item.path))) throw Error('Replay incomplete')
+      const response=await nextFetch(NEXT_API+'/trades?recovery=1')
+      if(!response.ok) throw Error()
+      const data=await response.json()
+      if(!Array.isArray(data.pending)||!Array.isArray(data.recent)||!Array.isArray(data.receipts)||
+          !Number.isFinite(data.balance)||!Number.isFinite(data.daily)) throw Error()
+      const restored:TradeRecord[]=[]
+      const ids=new Set<string>()
+      if(data.receipts.some((r:{id?:string})=>typeof r?.id!=='string'||!r.id.startsWith(CODE_VERSION+':'))) throw Error()
+      for(const row of [...data.recent.reverse(),...data.pending]) {
+        if(row.market!=='simulation'||row.accountMode!=='demo'||row.engineVersion!==CODE_VERSION||
+          row.isDemo!==true || !Number.isFinite(row.amount) || row.amount<0.1 || row.amount>1000 ||
+          !['manual','bot'].includes(row.source) || !['call','put'].includes(row.direction) ||
+          ![30,60,120,300].includes(row.expirySeconds) || !Number.isFinite(row.openPrice) || row.openPrice<=0 ||
+          !row.requestId || row.id!=='sim-'+row.requestId || ids.has(row.id) ||
+          !Number.isFinite(row.payout) || row.payout<=0 || row.payout>100 ||
+          !Number.isFinite(Date.parse(row.quoteAt)) || Date.parse(row.quoteAt)>Date.parse(row.openTime) ||
+          Date.parse(row.openTime)-Date.parse(row.quoteAt)>2000 ||
+          Date.parse(row.expiresAt)!==Date.parse(row.openTime)+row.expirySeconds*1000) throw Error()
+        ids.add(row.id)
+        if (data.pending.includes(row)) {
+          if(row.status!=='open'||!['UNKNOWN','OPEN'].includes(row.lifecycle)||row.closeTime!=null ||
+             row.exitQuoteAt!=null || row.closePrice!=null || row.profit!==0) throw Error()
+        } else {
+          if (row.lifecycle!=='SETTLED' || !['win','loss','draw'].includes(row.status) ||
+              !Number.isFinite(row.closePrice) || !(row.closePrice>0) ||
+              Date.parse(row.closeTime)!==Date.parse(row.expiresAt) ||
+              !Number.isFinite(Date.parse(row.exitQuoteAt)) || Date.parse(row.exitQuoteAt)>Date.parse(row.expiresAt) ||
+              Date.parse(row.expiresAt)-Date.parse(row.exitQuoteAt)>2000) throw Error()
+          const delta=(row.closePrice-row.openPrice)*(row.direction==='call'?1:-1)
+          const status=delta===0?'draw':delta>0?'win':'loss'
+          const profit=delta===0?0:delta>0?Math.round(row.amount*row.payout)/100:-row.amount
+          if(row.status!==status || row.profit!==profit) throw Error('Invalid restored result')
+        }
+        const trade:TradeRecord={...row,openTime:Date.parse(row.openTime),quoteAt:Date.parse(row.quoteAt),
+          expiresAt:Date.parse(row.expiresAt),exitQuoteAt:row.exitQuoteAt?Date.parse(row.exitQuoteAt):undefined,
+          closeTime:row.closeTime?Date.parse(row.closeTime):undefined}
+        restored.push(trade)
+      }
+      for (const trade of restored) {
+        if(trade.lifecycle==='OPEN') {
+          const saved=await boundedAck(this.postToNext('/trades/settle',{...orderIdentity(trade),lifecycle:'UNKNOWN',resolution:'restart'}))
+          if(!saved) throw Error('Restart quarantine not confirmed')
+          trade.lifecycle='UNKNOWN'
+          trade.resolution='restart'
+        }
+      }
+      this.trades=restored
+      this.restored=new Set<string>(data.receipts.map((r:{id:string})=>r.id))
+      this.simBalance.demo=data.balance
+      this.ensureDayRolled()
+      this.dayProfit=data.daily
+      this.ledgerReady=true
+      this.queueError=null
+      if(this.mode==='simulation') {
+        this.broadcast('balance',this.balanceSnapshot())
+        this.broadcast('trades:list',this.trades.slice(-100))
+      }
+    } catch {
+      this.queueError=this.queueError ?? 'Ledger recovery unavailable'
+      this.log('Simulation ledger unavailable. Orders paused.')
+      setTimeout(()=>void this.restoreLedger(),5000).unref()
+    } finally {
+      this.recovering=false
+      this.broadcast('ledger:status',this.ledgerState())
     }
-    this.posting = false
+  }
+
+  async voidUnknown(id:string,confirm:string) {
+    const trade=this.trades.find(t=>t.id===id && t.lifecycle==='UNKNOWN')
+    if(!this.ledgerReady || !trade || this.mode!=='simulation' || confirm!==id || this.queueError) return false
+    if(!await this.postToNext('/trades/settle',{...orderIdentity(trade),lifecycle:'VOID',confirm})) return false
+    this.trades=this.trades.filter(t=>t.id!==id)
+    this.broadcast('trades:list',this.trades.slice(-100))
+    this.broadcast('ledger:status',this.ledgerState())
+    return true
+  }
+
+  async persistReset() {
+    if(!this.ledgerReady||this.queueError||this.resetting||this.trades.some(t=>t.status==='open')) return false
+    this.resetting=true
+    try {
+      if(!await this.postToNext('/trades',{action:'resetSimulation'})) return false
+      this.resetSimBalance()
+      return true
+    } finally { this.resetting=false }
+  }
+
+  postToNext(path:string, body:unknown):Promise<boolean> {
+    return new Promise(resolve=>{
+      if (ledgerPaths.has(path) && !this.journalLoaded) {
+        this.queueError='Ledger recovery unavailable'
+        this.broadcast('ledger:status',this.ledgerState())
+        resolve(false)
+        return
+      }
+      this.postQueue.push({path,body:JSON.stringify(body),id:(body as {id?:string}).id,resolve})
+      if (ledgerPaths.has(path)) {
+        try { saveJournal(this.postQueue) }
+        catch {
+          this.queueError='Journal unavailable'
+          this.broadcast('ledger:status',this.ledgerState())
+          // Never send a ledger mutation before fsync succeeds. Retry safely
+          // when storage becomes available, preserving the same receipt.
+          if(!this.retryTimer) this.retryTimer=setTimeout(()=>void this.drainQueue(),2000).unref()
+          return
+        }
+      }
+      void this.drainQueue()
+    })
+  }
+
+  async drainQueue() {
+    if(this.posting) return
+    if (this.retryTimer) clearTimeout(this.retryTimer)
+    this.retryTimer=null
+    this.posting=true
+    try {
+      while(this.postQueue.length) {
+        const item=this.postQueue[0]
+        let status=0
+        try {
+          if(ledgerPaths.has(item.path)) saveJournal(this.postQueue)
+          const res=await nextFetch(NEXT_API+item.path,{method:item.path==='/config'?'PUT':'POST',
+            headers:{'Content-Type':'application/json'},body:item.body})
+          status=res.status
+          const ack=await res.json()
+          if (!res.ok || !ack.ok || (item.id && item.path!=='/config' && ack.id!==item.id)) throw Error()
+          if(item.path==='/trades' && item.id && (ack.trade?.id!==item.id || ack.trade.lifecycle!=='OPEN')) throw Error()
+          if(item.path==='/trades/settle' && (ack.trade?.id!==item.id || ack.trade.lifecycle!==JSON.parse(item.body).lifecycle)) throw Error()
+          if(item.path==='/signals' && ack.signal?.id!==item.id) throw Error()
+          if(ledgerPaths.has(item.path)) saveJournal(this.postQueue.slice(1))
+          this.postQueue.shift()
+          this.queueError=null
+          item.resolve(true)
+        } catch {
+          this.queueError=item.path+' HTTP '+status
+          this.log('Persistence paused: '+this.queueError)
+          if(status<400 || status>=500 || status===429) this.retryTimer=setTimeout(()=>void this.drainQueue(),2000).unref()
+          break
+        }
+      }
+    } finally {
+      this.posting=false
+      this.broadcast('ledger:status',this.ledgerState())
+    }
   }
 
   // ─── Snapshot / broadcast ───────────────────────────────────────────────
   log(msg: string) {
+    for (const secret of [this.config.ssid,this.derivToken,this.tg.config().token,process.env.PO_TRADER_INTERNAL_TOKEN]) {
+      if (secret) msg = msg.split(secret).join('[redacted]')
+    }
     this.logs.push({ ts: Date.now(), msg })
     if (this.logs.length > 120) this.logs.shift()
     this.broadcast('log', { ts: Date.now(), msg })
@@ -1471,15 +1832,15 @@ class TradingEngine {
   }
 
   broadcast(event: string, payload: unknown) {
-    if (this.io) this.io.emit(event, payload)
+    if (this.io) this.io.emit(event, event.startsWith('tg:') || event==='config' ? publicData(payload) : payload)
   }
 
-  snapshot(): ServiceStatus & { config: BotConfig; stats: unknown; adaptive: unknown[]; calendar: CalendarSnapshot | null; telegram: unknown } {
+  snapshot(): ServiceStatus & { poConnection:ReturnType<PocketOptionClient['status']>; ledger:unknown; config: BotConfig; stats: unknown; adaptive: unknown[]; calendar: CalendarSnapshot | null; telegram: unknown } {
     return {
       mode: this.mode,
       authenticated: this.mode === 'live'
         ? this.po.isAuthenticated
-        : this.mode === 'simulation' || this.mode === 'deriv',
+        : this.mode === 'simulation' || (this.mode === 'deriv' && this.deriv.connected),
       accountType: this.accountType,
       balance: this.balanceSnapshot().balance ?? 0,
       currency: this.mode === 'deriv' ? (this.deriv.account?.currency ?? 'USD') : 'USD',
@@ -1492,18 +1853,20 @@ class TradingEngine {
         connected: this.deriv.connected,
         authorized: this.derivAuthorized,
         streaming: this.deriv.streaming,
-        loginid: this.deriv.account?.loginid ?? null,
+        loginid: null,
         isVirtual: !!this.deriv.account?.isVirtual,
         currency: this.deriv.account?.currency ?? 'USD',
         appId: process.env.DERIV_APP_ID ?? '1089',
         symbolsAvailable: this.derivSymbolsOk,
         symbolsTotal: DERIV_CATALOG.length,
       } : undefined,
-      config: this.config,
+      poConnection:this.po.status(),
+      ledger:this.ledgerState(),
+      config: publicData(this.config),
       stats: this.statsSnapshot(),
       adaptive: this.adaptiveList(),
       calendar: this.calendar ?? calendarSnapshot(),
-      telegram: this.tg.info(),
+      telegram: publicData(this.tg.info()),
       chartAsset: this.chartAsset,
     }
   }
@@ -1531,7 +1894,8 @@ export interface EngineBoot {
   attach(server: ReturnType<typeof createServer>): void
 }
 
-export function bootEngine(path = '/'): EngineBoot {
+export function bootEngine(path = '/', allowRequest?: ServerOptions['allowRequest']): EngineBoot {
+  if (!allowRequest && !['development','test'].includes(process.env.NODE_ENV ?? '')) throw new Error('Owner authentication required')
   if (g.__PO_ENGINE__ && g.__PO_IO__) {
     // hot reload / re-boot: reuse the live engine (its handlers keep working)
     console.log('[re-boot] PO Trader engine reused — state preserved')
@@ -1546,10 +1910,14 @@ export function bootEngine(path = '/'): EngineBoot {
     // DO NOT change the default path '/', it is used by Caddy to forward the
     // request. The consolidated production server passes '/engine' instead.
     path,
-    cors: { origin: '*', methods: ['GET', 'POST'] },
+    allowRequest: allowRequest ?? ((req,done) => {
+      const loopback = ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress ?? '')
+      const local = /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(req.headers.host ?? '')
+      done(null,loopback && local && (!req.headers.origin || req.headers.origin === 'http://' + req.headers.host))
+    }),
     pingTimeout: 60000,
     pingInterval: 25000,
-    maxHttpBufferSize: 5e6,
+    maxHttpBufferSize: 65536,
   })
   engine.io = io
   g.__PO_ENGINE__ = engine
@@ -1560,7 +1928,7 @@ export function bootEngine(path = '/'): EngineBoot {
     socket.emit('state', engine.snapshot())
     socket.emit('assets', engine.assetList())
     socket.emit('balance', engine.balanceSnapshot())
-    socket.emit('trades:list', engine.trades.slice(-100))
+    socket.emit('trades:list', engine.mode === 'simulation' ? engine.trades.slice(-100) : [])
     socket.emit('signals:list', engine.signals.slice(-50))
     socket.emit('adaptive', { reason: 'connect', list: engine.adaptiveList() })
     socket.emit('calendar', engine.calendar ?? calendarSnapshot())
@@ -1568,41 +1936,55 @@ export function bootEngine(path = '/'): EngineBoot {
     engine.emitCandles(engine.chartAsset, 400)
 
     // ── connection control ──
-    socket.on('connect:live', (data: { ssid: string; region?: string }, ack?: (r: unknown) => void) => {
-      const ssid = String(data?.ssid ?? '').trim()
+    socket.on('connect:live', async (data: { ssid: string; region?: string }, ack?: (r: unknown) => void) => {
+      if(!await engine.waitForSettings()) return ack?.({ok:false,error:'Settings loading'})
+      if (engine.settingsBusy || engine.trades.some(t=>t.status==='open')) return ack?.({ok:false,error:'Settings or simulation order pending'})
+      const ssid = typeof data?.ssid==='string'?data.ssid.trim():''
+      const region=data?.region??engine.config.serverRegion
+      if(!['api-l','api-eu','api-us','api-msl'].includes(region)||ssid.length>8192)return ack?.({ok:false,error:'Invalid connection parameters'})
       if (!ssid) { ack?.({ ok: false, error: 'SSID is empty' }); return }
-      engine.connectLive(ssid, data.region ?? engine.config.serverRegion)
-      ack?.({ ok: true })
+      const ok=engine.connectLive(ssid,region)
+      ack?.({ok,...(!ok?{error:'Invalid authentication frame or pending record'}:{})})
     })
 
-    socket.on('connect:deriv', (data: { token?: string } | null, ack?: (r: unknown) => void) => {
-      const token = String((data as any)?.token ?? '').trim()
+    socket.on('connect:deriv', async (data: { token?: string } | null, ack?: (r: unknown) => void) => {
+      if(!await engine.waitForSettings()) return ack?.({ok:false,error:'Settings loading'})
+      if (engine.settingsBusy || engine.trades.some(t=>t.status==='open')) return ack?.({ok:false,error:'Settings or simulation order pending'})
+      const token = typeof data?.token==='string'?data.token.trim():''
       engine.connectDeriv(token || undefined)
       ack?.({ ok: true })
     })
 
     socket.on('deriv:reauth', (data: { token?: string }, ack?: (r: unknown) => void) => {
-      const token = String(data?.token ?? '').trim()
+      const token = typeof data?.token==='string'?data.token.trim():''
       if (!token) { ack?.({ ok: false, error: 'token required' }); return }
-      engine.derivToken = token
-      ;(engine.config as any).derivToken = token
-      engine.saveConfig()
-      engine.deriv.connect(token)
+      if (engine.mode !== 'deriv') return ack?.({ok:false,error:'Deriv not selected'})
+      engine.connectDeriv(token)
       ack?.({ ok: true })
     })
 
-    socket.on('sim:start', (_data: unknown, ack?: (r: unknown) => void) => {
+    socket.on('sim:start', async (_data: unknown, ack?: (r: unknown) => void) => {
+      if(!await engine.waitForSettings())return ack?.({ok:false,error:'Settings loading'})
+      if(engine.settingsBusy)return ack?.({ok:false,error:'Settings pending'})
       engine.startSimulation()
       ack?.({ ok: true })
     })
 
-    socket.on('sim:reset', (_data: unknown, ack?: (r: unknown) => void) => {
-      if (engine.mode !== 'simulation' && !(engine.mode === 'deriv' && !engine.derivAuthorized)) {
-        ack?.({ ok: false, error: 'Not in simulation mode' })
+    socket.on('ledger:inspect', (_data:unknown,ack?:(r:unknown)=>void)=>ack?.(engine.ledgerState()))
+    socket.on('ledger:retry',async (_data:unknown,ack?:(r:unknown)=>void)=>{
+      await engine.drainQueue()
+      await engine.restoreLedger()
+      ack?.(engine.ledgerState())
+    })
+    socket.on('sim:voidUnknown',async (data:{id:string;confirm:string},ack?:(r:unknown)=>void)=>{
+      ack?.({ok:await engine.voidUnknown(data?.id,data?.confirm)})
+    })
+    socket.on('sim:reset', async (_data: unknown, ack?: (r: unknown) => void) => {
+      if (engine.mode !== 'simulation' || engine.trades.some(t=>t.status==='open')) {
+        ack?.({ ok: false, error: 'Simulation with no pending orders required' })
         return
       }
-      engine.resetSimBalance()
-      ack?.({ ok: true })
+      ack?.({ok:await engine.persistReset()})
     })
 
     socket.on('disconnect:po', () => engine.disconnect())
@@ -1621,50 +2003,9 @@ export function bootEngine(path = '/'): EngineBoot {
     })
 
     // ── config ──
-    socket.on('config:update', (data: Partial<BotConfig>, ack?: (r: unknown) => void) => {
-      if (!data || typeof data !== 'object') { ack?.({ ok: false }); return }
-      const c = engine.config
-      const d = data as Record<string, unknown>
-      if (typeof d.tradeAmount === 'number') c.tradeAmount = Math.max(0.1, Math.min(1000, d.tradeAmount))
-      if (typeof d.minConfidence === 'number') c.minConfidence = Math.max(50, Math.min(95, Math.round(d.minConfidence)))
-      if (typeof d.expirySeconds === 'number') c.expirySeconds = [30, 60, 120, 300].includes(d.expirySeconds) ? d.expirySeconds : 60
-      if (typeof d.maxTrades === 'number') c.maxTrades = Math.max(1, Math.min(500, Math.round(d.maxTrades)))
-      if (typeof d.maxConcurrent === 'number') c.maxConcurrent = Math.max(1, Math.min(10, Math.round(d.maxConcurrent)))
-      if (typeof d.martingale === 'boolean') c.martingale = d.martingale
-      if (typeof d.mgFactor === 'number') c.mgFactor = Math.max(1, Math.min(4, d.mgFactor))
-      if (typeof d.mgMaxSteps === 'number') c.mgMaxSteps = Math.max(1, Math.min(8, Math.round(d.mgMaxSteps)))
-      if (typeof d.stopLoss === 'number') c.stopLoss = Math.max(0, d.stopLoss)
-      if (typeof d.takeProfit === 'number') c.takeProfit = Math.max(0, d.takeProfit)
-      if (typeof d.newsFilter === 'boolean') c.newsFilter = d.newsFilter
-      if (typeof d.dailyStopLoss === 'number') c.dailyStopLoss = Math.max(0, d.dailyStopLoss)
-      if (typeof d.dailyProfitTarget === 'number') c.dailyProfitTarget = Math.max(0, d.dailyProfitTarget)
-      if (typeof d.dynamicStake === 'boolean') c.dynamicStake = d.dynamicStake
-      if (typeof d.adaptiveThresholds === 'boolean') {
-        if (d.adaptiveThresholds !== c.adaptiveThresholds) {
-          c.adaptiveThresholds = d.adaptiveThresholds
-          engine.recomputeAdaptive('config')
-          engine.log(`🎯 Adaptive thresholds ${d.adaptiveThresholds ? 'ENABLED — per-asset bars auto-tune from live results' : 'disabled — using global threshold'}`)
-        }
-      }
-      // adjusting limits re-arms the daily guard
-      if (typeof d.dailyStopLoss === 'number' || typeof d.dailyProfitTarget === 'number') {
-        engine.dayLimitHit = null
-      }
-      if (Array.isArray(d.selectedAssets)) {
-        c.selectedAssets = (d.selectedAssets as string[]).filter(a => typeof a === 'string').slice(0, 25)
-        // deriv: keep the watch list in sync with the scan selection
-        if (engine.mode === 'deriv') {
-          for (const a of c.selectedAssets) {
-            if (!engine.deriv.watchedSymbols.includes(a)) engine.deriv.watch(a, engine.candles.count(a) < SCAN_CANDLES)
-          }
-        }
-      }
-      if (typeof d.demoMode === 'boolean' && d.demoMode !== (engine.accountType === 'demo')) {
-        engine.setAccount(d.demoMode ? 'demo' : 'real')
-      }
-      engine.saveConfig()
-      engine.broadcast('config', engine.config)
-      ack?.({ ok: true, config: engine.config })
+    socket.on('config:update', async (data: unknown, ack?: (r: unknown) => void) => {
+      const ok=await engine.updateSettings(data)
+      ack?.({ok,config:publicData(engine.config),...(!ok?{error:'Settings not saved or invalid'}:{})})
     })
 
     // ── bot ──
@@ -1676,7 +2017,7 @@ export function bootEngine(path = '/'): EngineBoot {
     socket.on('bot:stop', () => engine.stopBot('Manual stop'))
 
     // ── manual trade ──
-    socket.on('trade:manual', (data: { asset: string; direction: 'call' | 'put'; amount?: number; expiry?: number }, ack?: (r: unknown) => void) => {
+    socket.on('trade:manual', async (data: { asset: string; direction: 'call' | 'put'; amount?: number; expiry?: number }, ack?: (r: unknown) => void) => {
       if (!data?.asset || !data?.direction) { ack?.({ ok: false, error: 'invalid params' }); return }
       const trade = engine.placeTrade(
         data.asset, data.direction,
@@ -1684,7 +2025,8 @@ export function bootEngine(path = '/'): EngineBoot {
         data.expiry ?? engine.config.expirySeconds,
         'manual', 0,
       )
-      ack?.({ ok: !!trade, trade })
+      const ok=!!trade && await boundedAck(engine.orderSaved(trade.id))
+      ack?.(ok ? {ok,trade} : {ok:false,id:trade?.id,error:trade?'Persistence pending. Inspect the ledger before retrying.':'Simulation order rejected'})
     })
 
     // ── backtest ──
@@ -1692,49 +2034,40 @@ export function bootEngine(path = '/'): EngineBoot {
       const asset = data?.asset ?? engine.chartAsset
       const minConfidence = data?.minConfidence ?? engine.config.minConfidence
       const expirySeconds = data?.expirySeconds ?? engine.config.expirySeconds
-      let candles = engine.candles.closedCandles(asset)
-      if (candles.length < 300) {
-        if (engine.mode === 'simulation') {
-          engine.candles.seed(asset, engine.sim.history(asset, MAX_CANDLES))
-          candles = engine.candles.closedCandles(asset)
-        } else if (engine.mode === 'live') {
-          engine.backfill(asset, MAX_CANDLES)
-        } else if (engine.mode === 'deriv') {
-          // fetch real history straight from Deriv (up to 2000 candles)
-          try {
-            const hist = await engine.deriv.snapshotCandles(asset, 2000)
-            if (hist.length) {
-              engine.candles.mergeCandles(asset, hist)
-              candles = engine.candles.closedCandles(asset)
-            }
-          } catch { /* fall through */ }
-        }
-      }
+      const count = Math.min(2000,Math.max(300,Math.floor(data?.count ?? 2000)))
+      if (!Number.isFinite(count) || !Number.isInteger(minConfidence) || minConfidence<50 || minConfidence>95 || !engine.assets.has(asset))
+        return ack?.({ok:false,error:'Invalid replay input'})
+      const candles = engine.candles.closedCandles(asset).slice(-count)
       if (candles.length < 300) {
         ack?.({ ok: false, error: `Not enough candles for ${asset} (${candles.length}/300). Try again in a moment.` })
         return
       }
-      const result: BacktestResult = backtest(candles, asset, engine.payoutOf(asset), { minConfidence, expirySeconds })
-      engine.log(`📊 Backtest ${asset}: ${result.trades} trades, ${result.winRate}% win-rate, ${result.totalProfit > 0 ? '+' : ''}${result.totalProfit}$ profit`)
-      ack?.({ ok: true, result })
+      try {
+        const payout = engine.mode === 'simulation' ? engine.payoutOf(asset) : 92
+        const result: BacktestResult = backtest(candles,asset,payout,{minConfidence,expirySeconds})
+        ack?.({ok:true,result:{...result,source:engine.mode,payoutAssumption:payout,expirySeconds,model:'M1 confluence replay'}})
+      } catch (e) { ack?.({ok:false,error:e instanceof Error ? e.message : 'Replay failed'}) }
     })
 
     // ── signals scan on demand ──
-    socket.on('signal:scan', (data: { asset?: string }, ack?: (r: unknown) => void) => {
+    socket.on('signal:scan', async (data: { asset?: string }, ack?: (r: unknown) => void) => {
       const asset = data?.asset ?? engine.chartAsset
       const sig = engine.scanAsset(asset)
-      ack?.({ ok: true, signal: sig })
+      if (!sig) return ack?.({ok:true,signal:null,decision:'WAIT'})
+      engine.registerSignal(sig)
+      const saved=await boundedAck(engine.receiptSaved(sig.id))
+      if (!saved || !engine.signals.includes(sig) || sig.expiresAt<=Date.now())
+        return ack?.({ok:false,signal:null,decision:'WAIT',saved:false})
+      ack?.({ok:true,signal:sig,decision:sig.direction.toUpperCase(),saved})
     })
 
     // ── v6: take a signal manually (one-click from the feed) ──
-    socket.on('signal:take', (data: { id: string }, ack?: (r: unknown) => void) => {
+    socket.on('signal:take', async (data: { id: string }, ack?: (r: unknown) => void) => {
       const sig = engine.signals.find(s => s.id === data?.id)
       if (!sig) { ack?.({ ok: false, error: 'signal not found' }); return }
       if (sig.acted) { ack?.({ ok: false, error: 'already taken' }); return }
       const trade = engine.placeTrade(sig.asset, sig.direction, engine.config.tradeAmount, sig.expirySeconds, 'manual', sig.confidence, sig)
-      if (trade) {
-        sig.acted = true
-        engine.broadcast('signal:updated', sig)
+      if (trade && await boundedAck(engine.orderSaved(trade.id))) {
         ack?.({ ok: true, trade })
       } else {
         ack?.({ ok: false, error: 'trade rejected — see engine log' })
@@ -1757,14 +2090,14 @@ export function bootEngine(path = '/'): EngineBoot {
     socket.on('tg:config', (data: Record<string, unknown> | null, ack?: (r: unknown) => void) => {
       if (data && typeof data === 'object' && Object.keys(data).length) {
         const r = engine.tg.setConfig(data as never)
-        ack?.(r)
+        ack?.(publicData(r))
       } else {
-        ack?.({ ok: true, config: engine.tg.config(), status: engine.tg.info() })
+        ack?.(publicData({ ok: true, config: engine.tg.config(), status: engine.tg.info() }))
       }
     })
 
     socket.on('tg:test', (_d: unknown, ack?: (r: unknown) => void) => {
-      engine.tg.test().then(r => ack?.(r)).catch(e => ack?.({ ok: false, error: String(e) }))
+      engine.tg.test().then(r => ack?.(publicData(r))).catch(() => ack?.({ok:false,error:'Telegram unavailable'}))
     })
 
     socket.on('candles:get', (data: { asset?: string; count?: number }, ack?: (r: unknown) => void) => {
@@ -1782,17 +2115,17 @@ export function bootEngine(path = '/'): EngineBoot {
       let closed = engine.candles.closedCandles(asset)
       if (engine.mode === 'deriv' && closed.length < count) {
         try {
+          const manager = engine.candles
           const hist = await engine.deriv.snapshotCandles(asset, count)
+          if (manager !== engine.candles) return ack?.({ok:false,error:'Source changed'})
           if (hist.length) {
-            engine.candles.mergeCandles(asset, hist)
+            engine.candles.mergeCandles(asset, hist, true)
             closed = engine.candles.closedCandles(asset)
           }
         } catch { /* return what we have */ }
-      } else if (engine.mode === 'simulation' && closed.length < count) {
-        engine.candles.seed(asset, engine.sim.history(asset, Math.min(2000, count)))
-        closed = engine.candles.closedCandles(asset)
+
       }
-      ack?.({ ok: closed.length >= 100, asset, candles: closed.slice(-count), total: closed.length, error: closed.length < 100 ? `Only ${closed.length} candles available for ${asset} — select it in Market Watch or try the chart asset` : null })
+      ack?.({ ok: closed.length >= 100, asset, source:engine.mode, candles: closed.slice(-count), total: closed.length, error: closed.length < 100 ? `Only ${closed.length} candles available for ${asset} — select it in Market Watch or try the chart asset` : null })
     })
   })
 
@@ -1865,7 +2198,7 @@ if (import.meta.main) {
     })
 
     boot.attach(httpServer)
-    httpServer.listen(PORT, () => {
+    httpServer.listen(PORT, '127.0.0.1', () => {
       console.log(`PO Trader service listening on port ${PORT} [${CODE_VERSION}]`)
     })
 

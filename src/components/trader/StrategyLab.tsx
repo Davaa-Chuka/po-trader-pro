@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/accordion'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTrader } from './store'
+import type { StrategyReplayInput } from '@/lib/strategy-schema'
 import { backtestStrategy, type Candle, type StrategyBacktestResult } from '@/lib/strategy-backtest'
 import {
   parseStrategy, formatCondition, STRATEGY_DOCS,
@@ -80,6 +81,7 @@ export function StrategyLab({ asset }: { asset: string }) {
 
   const [library, setLibrary] = useState<Strategy[]>([])
   const [loadingLib, setLoadingLib] = useState(true)
+  const [libraryError,setLibraryError]=useState('')
   const [selected, setSelected] = useState<Strategy | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
 
@@ -92,6 +94,7 @@ export function StrategyLab({ asset }: { asset: string }) {
   const [btRunning, setBtRunning] = useState(false)
   const [btFor, setBtFor] = useState<'generated' | 'library' | null>(null)
   const [btStrategy, setBtStrategy] = useState<Strategy | null>(null)
+  const [btInput,setBtInput]=useState<StrategyReplayInput|null>(null)
   const [btResult, setBtResult] = useState<StrategyBacktestResult | null>(null)
   const [btError, setBtError] = useState<string | null>(null)
   const [savingStats, setSavingStats] = useState(false)
@@ -99,13 +102,16 @@ export function StrategyLab({ asset }: { asset: string }) {
 
   // ── library load (on mount) ──
   const loadLibrary = useCallback(async () => {
-    setLoadingLib(true)
+    setLoadingLib(true);setLibraryError('')
     try {
       const r = await fetch('/api/strategies')
-      const d = (await r.json()) as { ok: boolean; strategies?: Strategy[] }
-      if (d.ok && Array.isArray(d.strategies)) setLibrary(d.strategies)
+      const d = (await r.json()) as { ok: boolean; strategies?: Strategy[]; unavailableCount?:number }
+      if (r.ok&&d.ok && Array.isArray(d.strategies)) {
+        setLibrary(d.strategies)
+        if(d.unavailableCount)setLibraryError(d.unavailableCount+' stored strategies could not be validated; original data retained.')
+      } else setLibraryError('Strategy library unavailable. Retry to load.')
     } catch {
-      /* library stays empty — surfaced by the empty state */
+      setLibraryError('Strategy library unavailable. Retry to load.')
     } finally {
       setLoadingLib(false)
     }
@@ -153,12 +159,12 @@ export function StrategyLab({ asset }: { asset: string }) {
   }
 
   // ── save (create or upsert by id) ──
-  const saveStrategy = async (s: Strategy): Promise<Strategy | null> => {
+  const saveStrategy = async (s: Strategy,replay?:StrategyReplayInput): Promise<Strategy | null> => {
     try {
       const r = await fetch('/api/strategies', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ strategy: s }),
+        body: JSON.stringify({ strategy: s, ...(replay?{replay}:{}) }),
       })
       const d = (await r.json()) as { ok: boolean; strategy?: Strategy; errors?: string[] }
       if (d.ok && d.strategy) {
@@ -215,6 +221,7 @@ export function StrategyLab({ asset }: { asset: string }) {
     setBtRunning(true)
     setBtError(null)
     setBtResult(null)
+    setBtInput(null)
     setBtFor(source)
     setBtStrategy(s)
     let settled = false
@@ -227,14 +234,17 @@ export function StrategyLab({ asset }: { asset: string }) {
     socket.emit(
       'candles:fetch',
       { asset, count: 1500 },
-      (r: { ok?: boolean; candles?: Candle[]; total?: number; error?: string | null }) => {
+      (r: { ok?: boolean; candles?: Candle[]; total?: number; source?: string; asset?: string; error?: string | null }) => {
         if (settled || token !== btToken.current) return
         settled = true
         clearTimeout(guard)
         setBtRunning(false)
-        if (r?.ok && r.candles?.length) {
+        if(useTrader.getState().mode!==mode || useTrader.getState().chartAsset!==asset){setBtError('Source or selected pair changed — run again');return}
+        if (r?.ok && r.candles?.length && r.asset===asset && r.source===mode) {
           try {
-            const result = backtestStrategy(r.candles, s, 92, asset)
+            const input={candles:r.candles,asset,source:mode,payout:92}
+            const result = backtestStrategy(input.candles,s,input.payout,asset)
+            setBtInput(input)
             setBtResult(result)
             if (result.trades === 0) {
               toast.info('Backtest complete — 0 trades', {
@@ -259,25 +269,19 @@ export function StrategyLab({ asset }: { asset: string }) {
   }
 
   const saveStats = async () => {
-    if (!btResult) return
+    if (!btResult||!btInput) return
     setSavingStats(true)
     // prefer the live object from the launching view — it may have gained an
     // id via "Save to Library" after the backtest was launched
     const live = btFor === 'generated' ? generated : btFor === 'library' ? selected : null
     const base = live ?? btStrategy
     if (!base) { setSavingStats(false); return }
-    const updated: Strategy = {
-      ...base,
-      stats: {
-        trades: btResult.trades,
-        winRate: btResult.winRate,
-        profit: btResult.totalProfit,
-        asset: btResult.asset,
-        testedAt: Date.now(),
-      },
+    if(!btStrategy||JSON.stringify(btStrategy.rules)!==JSON.stringify(base.rules)){
+      toast.error('Strategy changed — run a new replay');setSavingStats(false);return
     }
-    const saved = await saveStrategy(updated)
+    const saved = await saveStrategy(base,btInput)
     if (saved) {
+      if(saved.stats?.calculation!=='server-replay-v1'||saved.stats.trades!==btResult.trades||saved.stats.winRate!==btResult.winRate||saved.stats.profit!==btResult.totalProfit){toast.error('Saved replay differs from displayed result');setSavingStats(false);return}
       setBtStrategy(saved)
       if (btFor === 'generated') setGenerated(g => (g ? saved : g))
       if (btFor === 'library') setSelected(sel => (sel ? saved : sel))
@@ -354,7 +358,7 @@ export function StrategyLab({ asset }: { asset: string }) {
           AI Strategy Lab
         </h2>
         <Badge variant="outline" className="border-zinc-800 px-1.5 text-[9px] font-bold text-zinc-500">
-          <Brain className="mr-1 h-2.5 w-2.5" /> REAL BACKTEST
+          <Brain className="mr-1 h-2.5 w-2.5" /> HISTORY REPLAY
         </Badge>
       </div>
 
@@ -390,7 +394,7 @@ export function StrategyLab({ asset }: { asset: string }) {
           <div className="mb-2 flex items-center gap-1.5 rounded-lg border border-emerald-900/40 bg-emerald-950/20 px-2 py-1.5">
             <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
             <p className="text-[10px] leading-tight text-emerald-300/90">
-              live feed attached: <span className="font-mono font-bold">{feedCount}</span> M1 candles ·{' '}
+              data feed attached: <span className="font-mono font-bold">{feedCount}</span> M1 candles ·{' '}
               <span className="font-mono font-bold">{movers.length}</span> movers ·{' '}
               {stats ? <>bot <span className="font-mono font-bold">{stats.winRate}%</span> WR</> : 'bot idle'}
               {feedCount < 30 && <span className="text-amber-400/80"> — open an asset in Market Watch for a richer feed</span>}
@@ -445,10 +449,11 @@ export function StrategyLab({ asset }: { asset: string }) {
                 <BacktestResults
                   running={btRunning}
                   result={btResult}
+                  source={btInput?.source}
                   error={btError}
                   onSaveStats={saveStats}
                   savingStats={savingStats}
-                  statsSaved={!!generated.stats?.testedAt}
+                  statsSaved={generated.stats?.calculation==='server-replay-v1'}
                 />
               )}
             </div>
@@ -460,7 +465,7 @@ export function StrategyLab({ asset }: { asset: string }) {
               <p className="text-[11px] font-medium text-zinc-500">Describe a trading idea — the AI builds it</p>
               <p className="mt-1 max-w-[260px] text-[10px] leading-relaxed text-zinc-600">
                 The prompt is combined with the live market feed (120 M1 candles, volatility, movers, bot stats)
-                and validated against the strategy schema. Then backtest it on real candle history.
+                and validated against the strategy schema. Then backtest it on available candle history.
               </p>
             </div>
           )}
@@ -468,6 +473,7 @@ export function StrategyLab({ asset }: { asset: string }) {
 
         {/* ── LIBRARY ────────────────────────────────────────────── */}
         <TabsContent value="library" className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+          {libraryError&&<div role="alert" className="mb-2 text-xs text-amber-300">{libraryError} <button className="underline" onClick={()=>loadLibrary()}>Retry</button></div>}
           {selected ? (
             <div className="space-y-2.5">
               <button
@@ -489,10 +495,11 @@ export function StrategyLab({ asset }: { asset: string }) {
                 <BacktestResults
                   running={btRunning}
                   result={btResult}
+                  source={btInput?.source}
                   error={btError}
                   onSaveStats={saveStats}
                   savingStats={savingStats}
-                  statsSaved={!!selected.stats?.testedAt}
+                  statsSaved={selected.stats?.calculation==='server-replay-v1'}
                 />
               )}
             </div>
@@ -508,7 +515,7 @@ export function StrategyLab({ asset }: { asset: string }) {
                   <FileJson className="mb-1.5 h-7 w-7 text-zinc-800" />
                   <p className="text-[11px] font-medium text-zinc-500">No saved strategies yet</p>
                   <p className="mt-1 max-w-[240px] text-[10px] leading-relaxed text-zinc-600">
-                    Generate one in AI Studio or upload a JSON strategy — then backtest it on real candles.
+                    Generate one in AI Studio or upload a JSON strategy — then backtest it on available candles.
                   </p>
                 </div>
               )}
@@ -536,12 +543,12 @@ export function StrategyLab({ asset }: { asset: string }) {
                     {s.description && (
                       <p className="mt-0.5 truncate text-[10px] text-zinc-500">{s.description}</p>
                     )}
-                    {s.stats && (s.stats.trades ?? 0) > 0 ? (
+                    {s.stats && typeof s.stats.trades==='number' ? (
                       <p className={cn(
                         'mt-1 font-mono text-[10px] font-bold tabular-nums',
-                        (s.stats.winRate ?? 0) > 55 ? 'text-emerald-400' : (s.stats.winRate ?? 0) < 50 ? 'text-red-400' : 'text-amber-400'
+                        s.stats.calculation!=='server-replay-v1'?'text-zinc-400':(s.stats.winRate ?? 0) > 55 ? 'text-emerald-400' : (s.stats.winRate ?? 0) < 50 ? 'text-red-400' : 'text-amber-400'
                       )}>
-                        {s.stats.winRate}% WR · {s.stats.trades}t · {s.stats.profit != null ? `${s.stats.profit >= 0 ? '+' : ''}${s.stats.profit}$` : ''} · {s.stats.asset}
+                        {s.stats.calculation==='server-replay-v1'?'Replay · source unverified':'Unverified history'} · {s.stats.winRate}% WR · {s.stats.trades}t · {s.stats.profit != null ? `${s.stats.profit >= 0 ? '+' : ''}${s.stats.profit}$` : ''} · {s.stats.asset}
                       </p>
                     ) : (
                       <p className="mt-1 text-[10px] italic text-zinc-600">not tested yet</p>
@@ -748,10 +755,11 @@ function SideBox({ side, tone }: { side: StrategySide; tone: 'call' | 'put' }) {
 // ─── backtest results (shared) ──────────────────────────────────────────────
 
 function BacktestResults({
-  running, result, error, onSaveStats, savingStats, statsSaved,
+  running, result, source, error, onSaveStats, savingStats, statsSaved,
 }: {
   running: boolean
   result: StrategyBacktestResult | null
+  source?: string
   error: string | null
   onSaveStats: () => void
   savingStats: boolean
@@ -780,7 +788,7 @@ function BacktestResults({
     return (
       <div className="flex items-center justify-center gap-2 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-4 text-[11px] text-zinc-500">
         <Loader2 className="h-4 w-4 animate-spin text-emerald-500" />
-        Fetching 1500 real candles &amp; replaying…
+        Fetching 1500 available candles &amp; replaying…
       </div>
     )
   }
@@ -805,12 +813,13 @@ function BacktestResults({
 
   return (
     <div className="space-y-2.5 rounded-lg border border-zinc-800/80 bg-zinc-900/40 p-2.5">
+      <p className="text-[10px] font-semibold text-amber-300">{source==='simulation'?'Synthetic simulation replay':source==='deriv'?'Deriv separate-market replay':source==='live'?'Pocket Option feed replay · not independently matched':'Source unverified'} · not a live performance result</p>
       <div className="flex items-center gap-3">
         <div>
           <div className={cn('font-mono text-2xl font-extrabold leading-none tabular-nums', wrTone)}>
             {result.winRate.toFixed(1)}%
           </div>
-          <div className="mt-0.5 text-[8px] font-bold uppercase tracking-wide text-zinc-600">win rate</div>
+          <div className="mt-0.5 text-[8px] font-bold uppercase tracking-wide text-zinc-600">historical replay rate</div>
         </div>
         <div className="ml-auto text-right">
           <div className={cn(
@@ -820,7 +829,7 @@ function BacktestResults({
             {result.totalProfit >= 0 ? '+' : ''}{result.totalProfit}$
           </div>
           <div className="mt-0.5 text-[8px] font-bold uppercase tracking-wide text-zinc-600">
-            profit · $1 stake · {result.payout}% payout
+            replay P/L · $1 stake · {result.payout}% assumed payout
           </div>
         </div>
       </div>
@@ -894,12 +903,12 @@ function BacktestResults({
 
       <div className="flex items-center justify-between gap-2">
         <p className="text-[9px] leading-tight text-zinc-600">
-          Breakeven at {result.payout}% payout = 52.1% WR.
+          Break-even with assumed {result.payout}% payout = {(100/(1+result.payout/100)).toFixed(1)}% of decided outcomes. Market origin and live accuracy are unverified.
           {result.trades < 30 && ' ⚠ Low sample — treat with caution.'}
         </p>
         <Button
           onClick={onSaveStats}
-          disabled={savingStats || result.trades === 0}
+          disabled={savingStats}
           className={cn(
             'h-6 shrink-0 gap-1 px-2 text-[10px] font-bold',
             statsSaved

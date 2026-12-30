@@ -8,16 +8,18 @@ import { FlaskConical, Loader2, TrendingUp, TrendingDown } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
 interface BacktestData {
-  asset: string; candles: number; trades: number; wins: number; losses: number; draws: number
+  asset: string; source: string; payoutAssumption: number; expirySeconds: number; candles: number; trades: number; wins: number; losses: number; draws: number
   winRate: number; totalProfit: number; maxDrawdown: number
   maxWinStreak: number; maxLossStreak: number
   profitCurve: number[]
-  confidenceBins: { range: string; trades: number; wins: number; winRate: number }[]
+  confidenceBins: { range: string; trades: number; decided: number; wins: number; winRate: number }[]
 }
 
 export function BacktestPanel({ asset }: { asset: string }) {
   const { backtest, runBacktest, config } = useTrader()
   const data = backtest.result as unknown as BacktestData | null
+  const breakeven=data&&Number.isFinite(data.payoutAssumption)&&data.payoutAssumption>0?100/(1+data.payoutAssumption/100):null
+  const sampleLabel=data?.source==='simulation'?'Synthetic simulation replay':data?.source==='deriv'?'Deriv replay · distinct market':data?.source==='live'?'Pocket Option replay · price match not verified':'Unverified source'
 
   // mini sparkline of equity curve
   const spark = useMemo(() => {
@@ -63,17 +65,17 @@ export function BacktestPanel({ asset }: { asset: string }) {
         {!data && !backtest.running && !backtest.error && (
           <div className="flex h-full flex-col items-center justify-center py-4 text-center">
             <FlaskConical className="mb-2 h-8 w-8 text-zinc-800" />
-            <p className="text-[11px] font-medium text-zinc-500">Validate the engine on history</p>
+            <p className="text-[11px] font-medium text-zinc-500">Replay the engine on historical data</p>
             <p className="mt-1 max-w-[250px] text-[10px] leading-relaxed text-zinc-600">
               Replays the last 2000 candles through the same confluence engine the bot uses,
-              entering at candle open and settling at close — showing win-rate, profit curve
-              and per-confidence accuracy.
+              entering at candle open and settling at the selected M1 horizon — showing historical outcomes, not live prediction accuracy.
             </p>
           </div>
         )}
 
         {data && (
           <div className="space-y-3">
+            <p className="text-[10px] text-amber-300">{sampleLabel} · {data.expirySeconds}s expiry · {data.payoutAssumption}% assumed payout. Not a live result.</p>
             <div className="flex flex-wrap items-center gap-2">
               <Badge variant="outline" className="border-zinc-700 text-[11px] font-bold text-zinc-200">
                 {data.asset}
@@ -88,7 +90,7 @@ export function BacktestPanel({ asset }: { asset: string }) {
             </div>
 
             <div className="grid grid-cols-4 gap-1.5">
-              <Stat label="Win rate" value={`${data.winRate}%`} tone={data.winRate >= 55 ? 'win' : data.winRate >= 52 ? 'neutral' : 'loss'} />
+              <Stat label="Replay win rate" value={data.wins+data.losses?`${data.winRate}%`:"—"} tone={data.winRate >= 55 ? 'win' : data.winRate >= 52 ? 'neutral' : 'loss'} />
               <Stat label="W / L / D" value={`${data.wins}/${data.losses}/${data.draws}`} />
               <Stat label="Max DD" value={`${data.maxDrawdown}$`} tone="loss" />
               <Stat label="Streaks" value={`${data.maxWinStreak}▲ ${data.maxLossStreak}▼`} />
@@ -105,7 +107,7 @@ export function BacktestPanel({ asset }: { asset: string }) {
             )}
 
             <div>
-              <div className="mb-1.5 text-[9px] font-bold uppercase text-zinc-600">Accuracy by confidence</div>
+              <div className="mb-1.5 text-[9px] font-bold uppercase text-zinc-600">Observed outcomes by strength score</div>
               <div className="space-y-1">
                 {data.confidenceBins.map((b) => (
                   <div key={b.range} className="flex items-center gap-2">
@@ -115,21 +117,21 @@ export function BacktestPanel({ asset }: { asset: string }) {
                         className={cn('h-full rounded', b.winRate >= 55 ? 'bg-emerald-600' : b.winRate >= 52 ? 'bg-amber-600' : 'bg-red-700')}
                         style={{ width: `${Math.min(100, b.winRate)}%` }}
                       />
-                      <div className="absolute inset-y-0 left-[52.1%] w-px bg-zinc-500" title="breakeven 52.1%" />
+                      {breakeven!=null&&<div className="absolute inset-y-0 w-px bg-zinc-500" style={{left:breakeven+'%'}} title={'Assumed break-even '+breakeven.toFixed(1)+'%'} />}
                     </div>
                     <span className={cn(
                       'w-14 shrink-0 font-mono text-[10px] font-bold tabular-nums',
                       b.winRate >= 55 ? 'text-emerald-400' : b.winRate >= 52 ? 'text-amber-400' : 'text-red-400'
                     )}>
-                      {b.trades ? `${b.winRate}%` : '—'}
+                      {b.decided ? `${b.winRate}%` : '—'}
                     </span>
-                    <span className="w-8 shrink-0 text-[9px] text-zinc-600">{b.trades}t</span>
+                    <span className="w-8 shrink-0 text-[9px] text-zinc-600">{b.decided}/{b.trades}</span>
                   </div>
                 ))}
               </div>
               <p className="mt-1.5 text-[9px] text-zinc-600">
-                Vertical marker = breakeven win-rate at 92% payout (52.1%).
-                {data.maxLossStreak > 4 && ' ⚠ Consider martingale limits — loss streaks detected.'}
+                Decided/total shown. Strength is not a predicted probability. {breakeven!=null&&'Assumed break-even '+breakeven.toFixed(1)+'%.'}
+                {data.maxLossStreak > 4 && ' Loss streaks occurred in this historical sample.'}
               </p>
             </div>
           </div>

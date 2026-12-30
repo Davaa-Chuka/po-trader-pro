@@ -2,7 +2,7 @@
 // Run: bun run ab-test-v5.ts (from project root — outside the service dir so
 // editing it never triggers the service's hot reload)
 import { MarketSimulator } from '../mini-services/po-trader/src/simulator'
-import { backtest } from './mini-services/po-trader/src/backtest'
+import { backtest } from '../mini-services/po-trader/src/backtest'
 
 const assets = ['EURUSD_otc', 'GBPUSD_otc', 'USDJPY_otc', 'BTCUSD', 'GOLD', 'AUDCAD_otc', 'EURJPY_otc', 'USDCHF_otc']
 const SEEDS = 3

@@ -16,6 +16,9 @@ interface Body {
 }
 
 export async function POST(req: NextRequest) {
+  if (process.env.PO_TRADER_EXTERNAL_AI_ENABLED !== '1') {
+    return NextResponse.json({ error: 'External AI is not enabled for this test release' }, { status: 503 })
+  }
   try {
     const body = (await req.json()) as Body
     if (!body.asset) return NextResponse.json({ error: 'asset required' }, { status: 400 })

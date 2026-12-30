@@ -1,41 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { canWriteEngineRecord, publicConfig } from '@/lib/owner-auth'
+import { validateSettings } from '../../../../mini-services/po-trader/src/config-validation'
 
 export const dynamic = 'force-dynamic'
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   try {
     let config = await db.botConfig.findUnique({ where: { id: 'main' } })
     if (!config) {
       config = await db.botConfig.create({ data: { id: 'main' } })
     }
-    const { id, createdAt, updatedAt, ...rest } = config
-    return NextResponse.json({ ...rest, id: undefined, updatedAt: undefined })
+    const { id, updatedAt, ...rest } = config
+    return NextResponse.json(publicConfig(rest))
   } catch (e) {
     return NextResponse.json({ error: 'db error' }, { status: 500 })
   }
 }
 
 export async function PUT(req: NextRequest) {
+  if (!canWriteEngineRecord(req.headers)) return NextResponse.json({ error: 'Engine authentication required' }, { status: 403 })
   try {
-    const body = await req.json()
-    const data: Record<string, unknown> = {}
-    const fields = [
-      'ssid', 'derivToken', 'lastPlatform', 'serverRegion', 'demoMode', 'autoTrade', 'tradeAmount', 'minConfidence',
-      'expirySeconds', 'maxTrades', 'maxConcurrent', 'martingale', 'mgFactor', 'mgMaxSteps',
-      'stopLoss', 'takeProfit', 'selectedAssets', 'newsFilter',
-      'dailyStopLoss', 'dailyProfitTarget', 'dynamicStake', 'adaptiveThresholds',
-    ]
-    for (const f of fields) {
-      if (body[f] !== undefined) data[f] = body[f]
-    }
+    const body = await req.json().catch(()=>null)
+    const data=validateSettings(body,'storage')
+    if(!data || !Object.keys(data).length)
+      return NextResponse.json({error:'Invalid settings'},{status:400})
     const config = await db.botConfig.upsert({
       where: { id: 'main' },
       update: data,
       create: { id: 'main', ...data },
     })
-    const { id, createdAt, updatedAt, ...rest } = config
-    return NextResponse.json({ ok: true, ...rest })
+    const { id, updatedAt, ...rest } = config
+    return NextResponse.json({ ok: true, ...publicConfig(rest) })
   } catch (e) {
     return NextResponse.json({ error: 'db error' }, { status: 500 })
   }

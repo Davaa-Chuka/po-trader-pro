@@ -83,18 +83,18 @@ export class MarketSimulator {
   }
 
   /** Generate synthetic M1 history (count candles ending at current minute). */
-  history(asset: string, count: number): Candle[] {
+  history(asset: string, count: number, includeCurrent = false, generatedAt = Date.now()): Candle[] {
     const st = this.states.get(asset)
     const base = assetBasePrice(asset)
     const vol = assetVol(asset)
     const digits = assetDigits(asset)
-    const nowSec = Math.floor(Date.now() / 1000)
+    const nowSec = Math.floor(generatedAt / 1000)
     const endTs = Math.floor(nowSec / 60) * 60 // current candle open
     const candles: Candle[] = []
     let price = base * (1 + (Math.random() - 0.5) * 0.01)
     let drift = 0
     for (let i = count - 1; i >= 0; i--) {
-      const ts = endTs - i * 60
+      const ts = endTs - (i + 1) * 60
       if (Math.random() < 0.02) drift = (Math.random() - 0.5) * 0.8
       if (Math.random() < 0.03) drift = 0
       const open = price
@@ -116,6 +116,20 @@ export class MarketSimulator {
     }
     // sync simulator state with the tail of generated history
     if (st) st.price = price
+    // Generate only elapsed half-second steps of the startup minute.
+    // No broker data or future samples enter this synthetic prefix.
+    if (includeCurrent && st) {
+      const open = round(price,digits)
+      const current = {time:endTs,open,high:open,low:open,close:open}
+      const steps = Math.floor((generatedAt - endTs*1000)/500)
+      for (let i=0; i<Math.min(120,steps); i++) {
+        this.step(asset,st)
+        current.close = round(st.price,digits)
+        current.high = Math.max(current.high,current.close)
+        current.low = Math.min(current.low,current.close)
+      }
+      candles.push(current)
+    }
     return candles
   }
 

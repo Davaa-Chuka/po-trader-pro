@@ -49,7 +49,24 @@ export interface StrategyStats {
   profit?: number
   asset?: string
   testedAt?: number
+  calculation?: 'server-replay-v1' | 'unverified-import' | 'legacy-unverified'
+  source?: string
+  sourceVerified?: false
+  inputSha256?: string
+  candles?: number
+  payoutAssumption?: number
+  expirySeconds?: number
+  wins?: number
+  losses?: number
+  draws?: number
 }
+export interface StrategyReplayInput {
+  candles: {time:number;open:number;high:number;low:number;close:number}[]
+  asset: string
+  source: string
+  payout: number
+}
+
 
 export interface Strategy {
   id?: string
@@ -107,7 +124,7 @@ Cond = { "left": IDENT, "op": ">"|"<"|">="|"<=", "right": IDENT | number }
 - UNITS MATTER: only compare oscillator-vs-oscillator/constant (e.g. rsi < 30) or price-vs-price (e.g. close < bbLower, ema0 > ema1). Never mix price-scale with 0-100 oscillators.
 - Backtest semantics: conditions are evaluated on CLOSED candle i; entry at open of candle i+1; settlement at close of candle i+1 (CALL wins iff close > open strictly; PUT wins iff close < open; equal = draw/stake returned).
 - filters: minAtrPct skips flat markets (atrPct must exceed it), maxAtrPct skips wild markets, trendAlign "ema50" allows CALL only when close > EMA50 and PUT only when close < EMA50.
-- expirySeconds is the recommended live expiry; the historical backtest always settles on the next 1-minute candle.`
+- Historical M1 replay supports 60, 120 and 300 seconds. 30 seconds needs tick data.`
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -195,6 +212,17 @@ function parseCondition(
     errors.push(`${path}: right must be an identifier or number`)
     return null
   }
+  if (typeof right === 'string') {
+    const unit = (id:string) => {
+      if (['rsi','stochK','stochD'].includes(id)) return 'oscillator'
+      if (id === 'atrPct' || id === 'bodyPct' || id === 'macdHist') return id
+      return 'price'
+    }
+    if (unit(left) !== unit(right)) {
+      errors.push(path + ': incompatible units')
+      return null
+    }
+  }
   return { left, op, right }
 }
 
@@ -211,6 +239,7 @@ function parseSide(
     return side
   }
   if (Array.isArray(raw.all)) {
+    if(raw.all.length>MAX_ALL)errors.push(path+'.all exceeds maximum conditions')
     for (const c of raw.all.slice(0, MAX_ALL)) {
       const cond = parseCondition(c, emaCount, errors, `${path}.all`)
       if (cond) side.all.push(cond)
@@ -219,11 +248,13 @@ function parseSide(
     errors.push(`${path}.all must be an array`)
   }
   if (Array.isArray(raw.any)) {
+    if(raw.any.length>MAX_ANY_GROUPS)errors.push(path+'.any exceeds maximum groups')
     for (const g of raw.any.slice(0, MAX_ANY_GROUPS)) {
       if (!Array.isArray(g)) {
         errors.push(`${path}.any group must be an array`)
         continue
       }
+      if(!g.length||g.length>MAX_ANY_GROUP_CONDS)errors.push(path+'.any group has invalid size')
       const group: StrategyCondition[] = []
       for (const c of g.slice(0, MAX_ANY_GROUP_CONDS)) {
         const cond = parseCondition(c, emaCount, errors, `${path}.any[]`)
@@ -241,26 +272,31 @@ function parseSide(
 
 function parseIndicators(raw: unknown, errors: string[]): StrategyRuleSet {
   const src = isRecord(raw) ? raw : {}
+  if(raw!=null&&!isRecord(raw))errors.push('rules.indicators must be an object')
+  const bounds:Record<string,[number,number,boolean]>={rsiPeriod:[5,30,true],bollingerPeriod:[10,50,true],bollingerMult:[1,4,false],stochK:[3,30,true],stochD:[3,30,true],atrPeriod:[7,30,true],macdFast:[2,30,true],macdSlow:[5,60,true],macdSignal:[2,30,true]}
+  for(const [key,[min,max,integer]] of Object.entries(bounds)){
+    if(src[key]!=null){
+      const v=toFinite(src[key])
+      if(v===null||v<min||v>max||(integer&&!Number.isInteger(v)))errors.push('Invalid indicator '+key)
+    }
+  }
   let emaPeriods: number[] = []
   if (Array.isArray(src.emaPeriods)) {
+    if(!src.emaPeriods.length||src.emaPeriods.length>4||src.emaPeriods.some(v=>{const n=toFinite(v);return n==null||!Number.isInteger(n)||n<5||n>200}))errors.push('Invalid EMA reference list')
     emaPeriods = src.emaPeriods
       .map((p) => toFinite(p))
       .filter((p): p is number => p != null)
       .map((p) => clampInt(p, 5, 200))
-      .filter((p, i, arr) => arr.indexOf(p) === i) // dedupe
+
       .slice(0, 4)
-      .sort((a, b) => a - b)
+    if (emaPeriods.length !== src.emaPeriods.length) errors.push("Invalid EMA reference list")
   }
+  if(src.emaPeriods!=null&&!Array.isArray(src.emaPeriods))errors.push('Invalid EMA reference list')
   if (!emaPeriods.length) emaPeriods = [9, 21, 50] // sane default
 
   let macdFast = clampInt(toFinite(src.macdFast) ?? 12, 2, 30)
   let macdSlow = clampInt(toFinite(src.macdSlow) ?? 26, 5, 60)
-  if (macdSlow <= macdFast) {
-    // sanitize: slow must exceed fast — swap rather than reject
-    const f = macdFast
-    macdFast = Math.min(macdSlow, 30)
-    macdSlow = Math.max(f + 1, 5)
-  }
+  if (macdSlow <= macdFast) errors.push('MACD slow must exceed fast')
   return {
     emaPeriods,
     rsiPeriod: clampInt(toFinite(src.rsiPeriod) ?? 14, 5, 30),
@@ -280,6 +316,8 @@ function parseFilters(raw: unknown, errors: string[]): StrategyFilters {
   const filters: StrategyFilters = {}
   const min = toFinite(src.minAtrPct)
   const max = toFinite(src.maxAtrPct)
+  if(src.minAtrPct!=null&&(min==null||min<0||min>10))errors.push('Invalid minAtrPct')
+  if(src.maxAtrPct!=null&&(max==null||max<0||max>10))errors.push('Invalid maxAtrPct')
   if (min != null) filters.minAtrPct = Math.round(clampNum(min, 0, 10) * 100) / 100
   if (max != null) filters.maxAtrPct = Math.round(clampNum(max, 0, 10) * 100) / 100
   if (filters.minAtrPct != null && filters.maxAtrPct != null && filters.minAtrPct > filters.maxAtrPct) {
@@ -293,7 +331,7 @@ function parseFilters(raw: unknown, errors: string[]): StrategyFilters {
   return filters
 }
 
-function parseStats(raw: unknown): StrategyStats | undefined {
+export function parseStats(raw: unknown): StrategyStats | undefined {
   if (!isRecord(raw)) return undefined
   const s: StrategyStats = {}
   const trades = toFinite(raw.trades)
@@ -313,7 +351,7 @@ function parseStats(raw: unknown): StrategyStats | undefined {
 /**
  * Validate + sanitize any unknown payload into a Strategy.
  * - structural problems (bad identifiers, bad op, bad types) → { ok: false, errors }
- * - out-of-range numbers are CLAMPED silently; arrays are capped at schema limits
+ * - invalid supplied indicator values and excess rule arrays are rejected
  */
 export function parseStrategy(input: unknown): { ok: true; strategy: Strategy } | { ok: false; errors: string[] } {
   const errors: string[] = []
@@ -349,8 +387,10 @@ export function parseStrategy(input: unknown): { ok: true; strategy: Strategy } 
   }
 
   // expiry
+  if(rawRules.expirySeconds!=null&&toFinite(rawRules.expirySeconds)==null)errors.push('Invalid expirySeconds')
   const expiryRaw = toFinite(rawRules.expirySeconds) ?? 60
-  const expirySeconds = EXPIRY_ALLOWED.includes(Math.round(expiryRaw)) ? Math.round(expiryRaw) : 60
+  if (!EXPIRY_ALLOWED.includes(expiryRaw)) errors.push('Unsupported expirySeconds')
+  const expirySeconds = expiryRaw
 
   if (errors.length) return { ok: false, errors }
 
