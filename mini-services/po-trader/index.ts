@@ -1005,6 +1005,19 @@ class TradingEngine {
   private receiptWrites = new Map<string,Promise<boolean>>()
   private restored = new Set<string>()
 
+  // Read-only shadow analysis. Never registers a signal or calls an order API.
+  async dualComparison(asset:string) {
+    // Lazy import keeps the existing order/scanner startup and tests independent.
+    const { compareDualResearch }=await import('./src/dual-comparison')
+    const now=Date.now()
+    if(this.accountType!=='demo'||this.mode==='disconnected'||asset!==this.chartAsset||
+       !this.assets.get(asset)?.open||(this.mode==='live'&&(!this.po.connected||!this.po.isAuthenticated))||
+       (this.mode==='deriv'&&!this.deriv.connected)) return null
+    const quote=this.quotes.get(asset)?.at(-1)
+    if(!quote||quote.time>now||now-quote.time>5000)return null
+    return compareDualResearch(this.candles.analysisWindow(asset).slice(-500),asset,this.mode,now,this.effectiveThreshold(asset))
+  }
+
   scanAsset(asset: string): Signal | null {
     if (!this.ledgerReady || this.settingsBusy || this.queueError) return null
     if ((this.cooldownUntil.get(asset) ?? 0)>Date.now() || (this.config.newsFilter && redZone())) return null
@@ -2199,6 +2212,18 @@ export function bootEngine(path = '/', allowRequest?: ServerOptions['allowReques
 
     socket.on('tg:test', (_d: unknown, ack?: (r: unknown) => void) => {
       engine.tg.test().then(r => ack?.(publicData(r))).catch(() => ack?.({ok:false,error:'Telegram unavailable'}))
+    })
+
+    let lastDualComparison=0
+    socket.on('research:dual-compare',async (data:{asset?:string}|null,ack?:(r:unknown)=>void)=>{
+      const now=Date.now()
+      if(typeof ack!=='function')return
+      if(now-lastDualComparison<3000)return ack({ok:false,error:'Wait before refreshing'})
+      lastDualComparison=now
+      if(typeof data?.asset!=='string')return ack({ok:false,error:'Invalid asset'})
+      try { const result=await engine.dualComparison(data.asset)
+        ack(result?{ok:true,result}:{ok:false,error:'DEMO source, fresh quote or complete M1 history not ready'})
+      } catch { ack({ok:false,error:'Research analysis unavailable'}) }
     })
 
     socket.on('candles:get', (data: { asset?: string; count?: number }, ack?: (r: unknown) => void) => {

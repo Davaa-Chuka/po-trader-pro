@@ -1,0 +1,8 @@
+7a62eff9803bcbeb84e76ffba7a9c8fd4e802c9f61de15a3a454e77d9a407609  ./core/analyze.js
+74bdf9fd81b00a78d4a571b04630b94c20e9a0bc3f8ab0a6bad7751c45edde37  ./core/data-quality.js
+8cd695ac10d85e0f6d3afb39e08e0a5c1d69dabf946af5d81da1c0e93f7e4ae8  ./core/journal-storage.js
+29173a18aa6b66425e78734e37929a73774cb60325edaa076eeaefd99e74c853  ./engines/auxiliary-engines.js
+46ab1369c6b6f9d458e19896f67ee21c936df07dd0b41182a027d2482287f6b2  ./engines/primary-engine-1.js
+acf16ee260d6fad5aa907a18f520180bf31e3ffe9caae8029125c93cb9ea9223  ./engines/primary-engine-2.js
+4fe03cc8048614bccecb884b33ad37a11b523092693e2ab33d0eddee185a1ba7  ./indicators/technical.js
+488b52bb050e0510451c64456f26a590b52c5f6fe68d553ae9e77081c4c0e805  ./vision/saved-chart-regions.js
