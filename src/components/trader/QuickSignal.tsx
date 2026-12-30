@@ -1,4 +1,5 @@
 'use client'
+import { MinutePreview } from './MinutePreview'
 import { useEffect, useState } from 'react'
 import { useTrader } from './store'
 import { LedgerStatusCard } from './LedgerStatusCard'
@@ -45,6 +46,8 @@ export function QuickSignal() {
         {poConnection.phase!=='error'&&<button className="underline" onClick={disconnectPo}>Cancel</button>}
       </div>}
       {mode==='live'&&!quoteReady&&<p className="mt-1 text-xs text-amber-300">WAIT · no recent authenticated broker quote</p>}
+      <MinutePreview now={now} />
+      <div className="mt-2 text-[11px] text-zinc-400">Closed M1 · current signal</div>
       {signal ? (
         <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
           <div>

@@ -1,4 +1,5 @@
 'use client'
+import type { Preview } from '../../../mini-services/po-trader/src/preview'
 
 // ─── Trader store: socket.io bridge to the po-trader mini-service ──────────
 
@@ -102,6 +103,7 @@ interface TraderState {
   priceTimes: Record<string, number>
   priceDirs: Record<string, 1 | -1>
   movers: MoverInfo[]
+  previews: Preview[]
   signals: Signal[]
   ledger: LedgerStatus | null
   trades: TradeRecord[]
@@ -176,6 +178,7 @@ export const useTrader = create<TraderState>((set, get) => ({
   priceTimes:{},
   priceDirs: {},
   movers: [],
+  previews: [],
   signals: [],
   ledger: null,
   trades: [],
@@ -239,7 +242,9 @@ export const useTrader = create<TraderState>((set, get) => ({
     set({ socket })
 
     socket.on('connect', () => set({ socketConnected: true, connectError: null }))
-    socket.on('disconnect', () => set({ socketConnected: false, ledger:null }))
+    socket.on('disconnect', () => set(st=>({ socketConnected:false,ledger:null,
+      previews:st.previews.map(p=>p.state==='preview'?{...p,state:'invalidated',reason:'Connection lost'}:p)
+    })))
     socket.on('connect_error', () => {
       set({ socketConnected: false, ledger:null, connectError: 'Trading engine unreachable — retrying…' })
     })
@@ -335,6 +340,10 @@ export const useTrader = create<TraderState>((set, get) => ({
         }
       }, 250)
     }
+    socket.on('preview:list', (rows:Preview[])=>set(st=>{
+      const ids=new Set(rows.map(p=>p.id))
+      return {previews:[...rows,...st.previews.filter(p=>!ids.has(p.id)).slice(0,80)]}
+    }))
     socket.on('signal', (s: Signal) => set(st => ({ signals: [...st.signals.filter(x=>x.id!==s.id).slice(-80), s] })))
     socket.on('signals:list', (list: Signal[]) => set({ signals: list }))
     socket.on('trade:opened', (t: TradeRecord) => set(st => {

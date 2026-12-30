@@ -8,6 +8,7 @@ import type { Candle } from './types'
 export class CandleManager {
   private closed = new Map<string, Candle[]>() // closed candles only, oldest→newest
   private forming = new Map<string, Candle>()
+  private observed = new WeakMap<Candle,number>()
   private maxCount: number
   /** Optional hook: fired once per candle that transitions forming→closed. */
   onClose: ((asset: string, candle: Candle) => void) | null = null
@@ -90,7 +91,11 @@ export class CandleManager {
       if (c.time < now && c.time >= newest) continue
       if (c.time < now) {
         if (this.preview.get(asset)?.time === c.time) this.preview.delete(asset)
-        if (!byTime.has(c.time)) byTime.set(c.time,{...c})
+        if (!byTime.has(c.time)) {
+          const row={...c}
+          this.observed.set(row,Date.now())
+          byTime.set(c.time,row)
+        }
       } else if (!f || f.time < now || !this.lastTick.has(asset)) {
         this.coverage.delete(asset)
         this.forming.set(asset,{...c})
@@ -107,6 +112,7 @@ export class CandleManager {
     const nowBucket = Math.floor(generatedAt / 60000) * 60
     const closedOnly = sorted.filter(c => c.time < nowBucket)
     const formingCandle = sorted.find(c => c.time === nowBucket)
+    for(const row of closedOnly)this.observed.set(row,generatedAt)
     this.closed.set(asset, closedOnly.slice(-this.maxCount))
     if (formingCandle) {
       this.forming.set(asset, { ...formingCandle })
@@ -116,11 +122,14 @@ export class CandleManager {
   }
 
   /** Only the latest continuous closed segment is eligible. */
-  analysisWindow(asset: string): Candle[] {
+  analysisWindow(asset: string, asOf?:number): Candle[] {
     const list = this.closed.get(asset) ?? []
     let start = list.length - 1
     while (start > 0 && list[start].time === list[start-1].time + 60) start--
-    return list.slice(start)
+    const window=list.slice(start)
+    // T-20 snapshots must exclude history delivered after their cutoff.
+    if(asOf!==undefined && window.some(c=>(this.observed.get(c)??Infinity)>asOf))return []
+    return window
   }
 
   closedCandles(asset: string): Candle[] {
@@ -149,6 +158,7 @@ export class CandleManager {
     const list = this.closed.get(asset) ?? []
     const last = list.length ? list[list.length - 1] : null
     if (last && candle.time <= last.time) return
+    this.observed.set(candle,Date.now())
     list.push(candle)
     if (list.length > this.maxCount) list.splice(0, list.length - this.maxCount)
     this.closed.set(asset, list)

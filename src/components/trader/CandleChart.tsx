@@ -185,6 +185,7 @@ interface Latest {
   panel: Panel
   asset: string
   timeframe: number
+  priceDigits?: number
 }
 
 // client components are still server-prerendered — avoid the SSR layout-effect warning
@@ -192,13 +193,15 @@ const useIsoLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : use
 
 /* ══ component ════════════════════════════════════════════════════════════ */
 
-export function CandleChart({ asset, timeframe = 1 }: { asset: string; timeframe?: 1 | 5 | 15 }) {
-  // fine-grained store selectors → re-render only when these slices change
-  const candles = useTrader(s => s.candles)
-  const forming = useTrader(s => s.forming)
-  const trades = useTrader(s => s.trades)
-  const signals = useTrader(s => s.signals)
-  const livePrice = useTrader(s => s.prices[asset])
+const NO_TRADES: TradeRecord[] = []
+const NO_SIGNALS: Signal[] = []
+export function CandleChart({ asset, timeframe = 1, snapshot }: { asset: string; timeframe?: 1 | 5 | 15; snapshot?:{candles:Candle[];forming:Candle|null} }) {
+  // Snapshot data stays separate from the live/scanner store and trade overlays.
+  const candles = useTrader(s => snapshot ? snapshot.candles : s.candles)
+  const forming = useTrader(s => snapshot ? snapshot.forming : s.forming)
+  const trades = useTrader(s => snapshot ? NO_TRADES : s.trades)
+  const signals = useTrader(s => snapshot ? NO_SIGNALS : s.signals)
+  const livePrice = useTrader(s => snapshot ? (snapshot.forming?.close??snapshot.candles.at(-1)?.close) : s.prices[asset])
 
   const [panel, setPanel] = useState<Panel>('rsi')
   const [atLive, setAtLive] = useState(true)
@@ -344,7 +347,7 @@ export function CandleChart({ asset, timeframe = 1 }: { asset: string; timeframe
     hi += span * 0.06
     lo -= (hi - lo) * 0.1 // room for volume bars
     const yOf = (p: number) => mainTop + mainH - ((p - lo) / (hi - lo)) * mainH
-    const digits = countDigits(data[n - 1].close)
+    const digits = st.priceDigits ?? countDigits(data[n - 1].close)
 
     /* axis frame */
     ctx.lineWidth = 1
@@ -820,7 +823,7 @@ export function CandleChart({ asset, timeframe = 1 }: { asset: string; timeframe
       data, series, hasForming:
         forming != null && data.length > 0
         && data[data.length - 1].time === Math.floor(forming.time / bucketSec) * bucketSec,
-      livePrice, trades, signals, panel, asset, timeframe,
+      livePrice, trades, signals, panel, asset, timeframe, priceDigits:snapshot?5:undefined,
     }
     const n = data.length
     if (n > 0) {
@@ -1114,11 +1117,11 @@ export function CandleChart({ asset, timeframe = 1 }: { asset: string; timeframe
         <button
           type="button"
           onClick={goLive}
-          aria-label="Jump back to the live candle"
-          title="Back to live (double-click the chart)"
+          aria-label={snapshot?"Jump back to the latest snapshot":"Jump back to the live candle"}
+          title={snapshot?"Back to snapshot":"Back to live (double-click the chart)"}
           className="absolute bottom-[26px] right-[72px] flex items-center gap-1 rounded-full bg-emerald-600 px-2 py-0.5 text-[10px] font-bold text-white shadow-md shadow-emerald-950/40 transition-colors hover:bg-emerald-500"
         >
-          <span className="animate-pulse">●</span> LIVE
+          {snapshot?"SNAPSHOT":<><span className="animate-pulse">●</span> LIVE</>}
         </button>
       )}
     </div>

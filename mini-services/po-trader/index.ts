@@ -14,6 +14,7 @@ import { validateSettings, confirmedSettings } from './src/config-validation'
 import { PocketOptionClient } from './src/pocket-option'
 import { MarketSimulator } from './src/simulator'
 import { CandleManager } from './src/candle-manager'
+import { forecast, type Preview } from './src/preview'
 import { analyze, nextCandleOpen } from './src/signal-engine'
 import { backtest, type BacktestResult } from './src/backtest'
 import { calendarSnapshot, redZone, type CalendarSnapshot } from './src/calendar'
@@ -122,13 +123,13 @@ class TradingEngine {
   io: Server | null = null
   mode: 'disconnected' | 'live' | 'simulation' | 'deriv' = 'disconnected'
   config: BotConfig = { ...DEFAULT_CONFIG, adaptiveThresholds:false }
-  private quotes = new Map<string, {time:number; price:number}[]>()
+  private quotes = new Map<string, {time:number; price:number;received:number}[]>()
   private recordQuote(asset:string,price:number,time:number) {
     if (!this.assets.has(asset) || !Number.isFinite(time) || !Number.isFinite(price) ||
         price <= 0 || time > Date.now() || Date.now()-time > 5000) return false
     const history = this.quotes.get(asset) ?? []
     if (history.length && time < history[history.length-1].time) return false
-    history.push({time,price})
+    history.push({time,price,received:Date.now()})
     if (history.length > 900) history.shift()
     this.quotes.set(asset,history)
     return true
@@ -1128,6 +1129,7 @@ class TradingEngine {
   }
 
   stopBot(reason?: string) {
+    this.invalidatePreviews('Scanner stopped')
     this.botRunning = false
     this.deferredScan = undefined
     this.pendingSignals = []
@@ -1138,6 +1140,54 @@ class TradingEngine {
       clearInterval(this.botTimer)
       this.botTimer = null
     }
+  }
+
+  previews: Preview[] = []
+
+  private invalidatePreviews(reason:string) {
+    if (!this.previews.some(p=>p.state==='preview')) return
+    this.previews=this.previews.map(p=>p.state==='preview'
+      ? {...p,state:'invalidated',reason,changedAt:Date.now()} : p)
+    this.broadcast('preview:list',this.previews)
+  }
+
+  private previewTick(now:number) {
+    const minute=Math.floor(now/60000)*60000
+    const asOf=minute+40000, entryAt=minute+60000
+    const expirySeconds=this.config.expirySeconds
+    const blocked=(asset:string)=>!this.ledgerReady || this.settingsBusy || !!this.queueError ||
+      !this.assets.get(asset)?.open || this.mode==='disconnected' ||
+      (this.mode==='live' && (!this.po.connected || !this.po.isAuthenticated)) ||
+      (this.mode==='deriv' && !this.deriv.connected) ||
+      (this.cooldownUntil.get(asset)??0)>now || (this.config.newsFilter && !!redZone())
+    let changed=false
+    this.previews=this.previews.map(p=>{
+      if(p.state!=='preview')return p
+      const q=this.quotes.get(p.asset)?.at(-1)
+      if(now>=p.entryAt){
+        changed=true
+        return {...p,state:'ended',changedAt:now}
+      }
+      if(p.decision!=='WAIT' && (blocked(p.asset)||!q||now-q.time>5000)){
+        changed=true
+        return {...p,state:'invalidated',changedAt:now,reason:'Feed or guard changed'}
+      }
+      return p
+    })
+    if(now>=asOf && now<asOf+1500 && this.previews[0]?.entryAt!==entryAt && this.mode!=='disconnected'){
+      const source=this.mode, mode=this.accountType
+      this.previews=[...new Set(this.config.selectedAssets)].map(asset=>{
+        const minConfidence=Math.max(this.effectiveThreshold(asset),this.config.newsFilter && this.highImpactNews?this.config.minConfidence+5:0)
+        const decision=blocked(asset)?{decision:'WAIT' as const,reason:'Feed or risk guard'}:
+          forecast(this.candles.analysisWindow(asset,asOf),this.quotes.get(asset)??[],{
+            minConfidence,expirySeconds,asOfMs:asOf,newsBias:this.newsBiasForAsset(asset),useNewsFilter:this.config.newsFilter})
+        return {id:'preview:'+signalReceiptId(source,mode,asset,entryAt,expirySeconds),
+          asset,source,mode,asOf,createdAt:Date.now(),entryAt,expirySeconds,
+          expiresAt:entryAt+expirySeconds*1000,state:'preview',...decision}
+      })
+      changed=true
+    }
+    if(changed)this.broadcast('preview:list',this.previews)
   }
 
   private botTick() {
@@ -1158,6 +1208,7 @@ class TradingEngine {
       return
     }
 
+    this.previewTick(nowMs)
     // Allow initial rollover ticks, scan once per closed M1 boundary.
     if (phaseMs >= 500 && phaseMs < 5000) {
       const boundaryMs = Math.floor(nowMs / periodMs) * periodMs
@@ -1620,6 +1671,7 @@ class TradingEngine {
     const patch=validateSettings(value,'socket',new Set(this.assets.keys()))
     if(!patch||!Object.keys(patch).length||!this.settingsReady||this.settingsBusy||
        (patch.autoTrade===true&&(this.mode!=='simulation'||this.accountType!=='demo'))) return false
+    this.invalidatePreviews('Settings changed')
     const epoch=++this.settingsEpoch
     this.deferredScan=undefined
     this.settingsBusy=true
@@ -1929,6 +1981,7 @@ export function bootEngine(path = '/', allowRequest?: ServerOptions['allowReques
     socket.emit('assets', engine.assetList())
     socket.emit('balance', engine.balanceSnapshot())
     socket.emit('trades:list', engine.mode === 'simulation' ? engine.trades.slice(-100) : [])
+    socket.emit('preview:list',engine.previews)
     socket.emit('signals:list', engine.signals.slice(-50))
     socket.emit('adaptive', { reason: 'connect', list: engine.adaptiveList() })
     socket.emit('calendar', engine.calendar ?? calendarSnapshot())

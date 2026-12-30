@@ -62,3 +62,20 @@ export function ownerBoundary(req: IncomingMessage): { ok: boolean; status: 401 
 export function canWriteEngineRecord(headers: Headers): boolean {
   return isInternalToken(headers.get('x-po-internal-token'))
 }
+
+// Defence in depth for the quota-consuming market-data route, including a web-only
+// start. No engine/internal-token access and no cross-site Basic-auth requests.
+export function canRequestOtcSnapshot(headers:Headers):boolean {
+  const password=process.env.PO_TRADER_OWNER_PASSWORD
+  if(!password||password.length<16||headers.get('sec-fetch-site')==='cross-site')return false
+  const origin=headers.get('origin')
+  if(!origin&&headers.get('sec-fetch-site'))return false
+  if(origin){
+    try{
+      const parsed=new URL(origin)
+      if(!['https:','http:'].includes(parsed.protocol)||parsed.host!==headers.get('host')||parsed.origin!==origin)return false
+    }catch{return false}
+  }
+  const user=process.env.PO_TRADER_OWNER_USER||'owner'
+  return equalSecret(headers.get('authorization')??undefined,'Basic '+Buffer.from(user+':'+password,'utf8').toString('base64'))
+}

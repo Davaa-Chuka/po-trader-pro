@@ -9,6 +9,7 @@ import { TopMovers } from '@/components/trader/TopMovers'
 import { MarketWatch } from '@/components/trader/MarketWatch'
 import { SignalFeed } from '@/components/trader/SignalFeed'
 import { QuickSignal } from '@/components/trader/QuickSignal'
+import { OTCFeedPanel } from '@/components/trader/OTCFeedPanel'
 import { BotPanel } from '@/components/trader/BotPanel'
 import { TradePanel } from '@/components/trader/TradePanel'
 import { TradesTable } from '@/components/trader/TradesTable'
@@ -163,6 +164,7 @@ export default function Home() {
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 space-y-3 px-3 py-3 sm:px-5">
         <QuickSignal />
+        <OTCFeedPanel />
         {/* KPI row */}
         <div className="panel-in" style={{ animationDelay: '0ms' }}>
           <StatsCards />

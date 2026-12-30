@@ -39,6 +39,22 @@ export interface AnalysisResult {
 let signalCounter = 0
 
 export function analyze(candles: Candle[], asset: string, payout: number, opts: EngineOptions): AnalysisResult {
+  return evaluate(candles, asset, payout, opts)
+}
+
+// A partial M1 updates only the fast indicators. Higher timeframes and
+// history validation always use the closed prefix. Never issue a Signal here.
+export function previewScore(closed:Candle[], partial:Candle, opts:EngineOptions) {
+  if (closed.length < 120 || closed.at(-1)?.time !== partial.time-60 ||
+      opts.asOfMs !== partial.time*1000+40000 ||
+      ![partial.open,partial.close,partial.high,partial.low].every(v=>Number.isFinite(v)&&v>0) ||
+      partial.low>Math.min(partial.open,partial.close) || partial.high<Math.max(partial.open,partial.close)) return
+  return evaluate(closed,'',0,opts,partial).preview
+}
+
+function evaluate(closed:Candle[], asset:string, payout:number, opts:EngineOptions, partial?:Candle):
+  AnalysisResult & {preview?:{direction:'call'|'put',confidence:number}} {
+  const candles = partial ? [...closed,partial] : closed
   const n = candles.length
   const emptySnap = {
     ema9: NaN, ema21: NaN, ema50: NaN, rsi: NaN, stochK: NaN, stochD: NaN,
@@ -46,7 +62,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
     bbLower: NaN, bbPctB: NaN, bbBandwidth: NaN, atr: NaN, atrAvg: NaN, adx: NaN,
     pattern: 'n/a',
   }
-  if (n < 60 || !validSeries(candles, opts.asOfMs) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
+  if (n < 60 || !validSeries(closed, opts.asOfMs) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
     return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: ['Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap }
   }
 
@@ -117,7 +133,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   // A 1-min signal that agrees with the 5-min trend has materially higher
   // expectancy; an M1 signal fighting a strong M5 trend is faded.
   let mtfScore = 0
-  const m5 = aggregateCandles(candles, 5)
+  const m5 = aggregateCandles(closed, 5)
   const m5n = m5.length
   if (m5n >= 50) {
     const m5closes = m5.map(c => c.close)
@@ -157,7 +173,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   // fast reversals), but it vetoes strong counter-macro M1 setups.
   let htfScore = 0
   const useHtf = opts.useHtf !== false
-  const m15 = aggregateCandles(candles, 15)
+  const m15 = aggregateCandles(closed, 15)
   const m15n = m15.length
   if (useHtf && m15n >= 26) {
     const m15closes = m15.map(c => c.close)
@@ -412,6 +428,7 @@ export function analyze(candles: Candle[], asset: string, payout: number, opts: 
   const now = opts.asOfMs ?? Date.now()
   if (now < nextBoundary + Math.min(60, opts.expirySeconds)*1000 &&
       Number.isFinite(score) && score !== 0 && confidence >= opts.minConfidence && !blocked && [30,60,120,300].includes(opts.expirySeconds)) {
+    if (partial) return {signal:null,preview:{direction,confidence},score:scorePct,regime,components,reasons,indicatorSnapshot:snap}
     const period = opts.expirySeconds
     signal = {
       id: `sig-${now}-${++signalCounter}`,
