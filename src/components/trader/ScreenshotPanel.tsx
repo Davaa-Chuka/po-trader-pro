@@ -37,7 +37,16 @@ export function ScreenshotPanel(){
       <p>Танигдсан: <b>{result.candles.length}</b> · Хаагдсан гэж авч үзсэн: {result.closedCount} (сүүлийн лааг хассан)</p>
       <p className="text-base font-bold">Судалгааны чиглэл: {result.decision}</p>
       <p>{result.reason}</p>
-      {result.score!==null&&<p>Нэгдсэн үнэлгээ: {result.score} / ±100 (амжилтын хувь биш)</p>}
+      {result.score!==null&&<p>Нэгдсэн үнэлгээ: {result.score} / ±100 (амжилтын хувь биш) · Индикатор: {result.indicatorScore}</p>}
+      {result.pattern&&<p>Лааны бүтэц: {result.pattern}</p>}
+      <div className="rounded border border-zinc-700 p-2">
+        <b>Monte Carlo · 10,000 удаа</b>
+        {result.monteCarlo?<><p>Түүхэн тохирох жишээ: {Object.values(result.monteCarlo.history).reduce((a,b)=>a+b,0)}</p>
+          <p>Симуляцийн дүн: өсөх {result.monteCarlo.draws.up} · буурах {result.monteCarlo.draws.down} · тодорхойгүй {result.monteCarlo.draws.tie}</p>
+          <p>Нэгдсэн шийдвэрт эзлэх жин: {(result.monteCarlo.weight*100).toFixed(1)}% · {result.monteCarlo.evidence==='UNCERTAIN'?'Түүхэн нотолгоо сул':result.monteCarlo.evidence}</p>
+          <p className="text-zinc-400">10,000 давталт нь 10,000 бодит арилжаа биш. Зургийн түүхэн лаанаас дахин түүвэрлэсэн.</p></>:<p>Түүхэн жишээ байхгүй.</p>}
+      </div>
+      <p className="text-zinc-400">Зурагт байхгүй M5/M15, бодит ханш, мэдээг тооцоонд зохиож оруулахгүй.</p>
       {Object.entries(result.indicators).map(([k,v])=><span key={k} className="inline-block mr-2">{k}: {v.toFixed(2)}</span>)}
       <p className="text-amber-300">Зөвхөн зургийн харьцангуй тооцоо. Бодит OHLC үнэ, лааны яг цаг болон ашигтай ажиллагаа батлагдаагүй. Автомат арилжаанаас тусдаа.</p>
     </div>}
