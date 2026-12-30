@@ -33,6 +33,7 @@ export function DualComparisonPanel(){
       <p>{result.called}/9 дуудагдсан · {result.ready}/9 тооцооны өгөгдөл бэлэн</p>
       <div className="grid grid-cols-2 gap-1 sm:grid-cols-3">{result.engines.map(e=><div key={e.id} className="rounded bg-zinc-900 p-2"><b>{e.id}</b><br/>{e.result??'WAIT'} · {e.state}</div>)}</div>
       <p>{result.reason}</p>
+      <div className="rounded border border-emerald-800 p-2"><b>Нэгдсэн ажилтан: {result.worker.decision}</b> · Оноо {result.worker.score??'—'}<p>{result.worker.reason}</p>{result.worker.evidence.map((e,i)=><p key={i}>{e}</p>)}<p>Баталгаажуулалтын чиглэл: {result.worker.qualifiedDirection} · автомат оролтгүй</p></div>
       {result.mc&&<p>Monte Carlo (ижил хугацаа): 10,000 түүвэр · {result.mc.matches} түүхэн жишээ · {result.mc.up} өсөх / {result.mc.down} буурах · {result.mc.evidence}</p>}
       <p className="text-amber-300">200 архивын дүрэм идэвхжээгүй ({result.archivedRulesEvaluated}); сургалт идэвхгүй. Магадлал, ашгийн баталгаа биш.</p>
     </div>}

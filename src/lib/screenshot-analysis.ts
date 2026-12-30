@@ -92,11 +92,16 @@ export function detectScreenshotCandles({width:w,height:h,data}:Raster):PixelCan
   const modeWidth=median(merged.map(c=>c.right-c.left+1))
   const eligible=merged.filter(c=>c.right-c.left+1>=modeWidth*.60&&c.right-c.left+1<=modeWidth*1.25)
   eligible.sort((a,b)=>a.x-b.x)
+  // Estimate the base pitch from consecutive eligible bodies. Do not
+  // treat every second body as one continuous time series after a gap.
+  const minPitch=Math.max(3,modeWidth*1.04)
+  const gaps=eligible.slice(1).map((c,i)=>c.x-eligible[i].x).filter(g=>g>=minPitch&&g<=w*.06)
+  const basePitch=median(gaps)
   // Find a single regularly spaced chain. Reject gaps, don't fill missing bars.
   let best:PixelCandle[]=[]
   for(let i=0;i<eligible.length;i++) for(let j=i+1;j<Math.min(eligible.length,i+5);j++){
     const pitch=eligible[j].x-eligible[i].x
-    if(pitch<Math.max(3,modeWidth*1.04)||pitch>w*.06)continue
+    if(pitch<minPitch||pitch>w*.06||(gaps.length>=5&&Math.abs(pitch-basePitch)>basePitch*.24))continue
     const run=[eligible[i]]
     for(let target=eligible[i].x+pitch;target<=w;target=run.at(-1)!.x+pitch){
       const slot=eligible.filter(c=>Math.abs(c.x-target)<pitch*.24)
@@ -112,7 +117,13 @@ export function detectScreenshotCandles({width:w,height:h,data}:Raster):PixelCan
   if(best.some(c=>c.right-c.left+1>pitch*.95 || c.right-c.left+1>typicalWidth*1.8))return []
   // An isolated legitimate candle just beyond the chain signals an omitted bar.
   const lo=best[0].x,hi=best.at(-1)!.x
-  if(eligible.some(c=>((c.x<lo&&lo-c.x<pitch*3)||(c.x>hi&&c.x-hi<pitch*3))&&Math.abs((c.right-c.left+1)-typicalWidth)<=Math.max(2,typicalWidth*.4)))return []
+  const matchingWidth=(c:PixelCandle)=>Math.abs((c.right-c.left+1)-typicalWidth)<=Math.max(2,typicalWidth*.4)
+  if(eligible.some(c=>((c.x<lo&&lo-c.x<pitch*3)||(c.x>hi&&c.x-hi<pitch*3))&&matchingWidth(c)))return []
+  // An additional run of three same-pitch bodies is credible evidence of
+  // omitted history or a missing right edge, even across a wide occlusion.
+  const outside=eligible.filter(c=>(c.x<lo||c.x>hi)&&matchingWidth(c))
+  if(outside.some(c=>outside.some(d=>Math.abs(d.x-c.x-pitch)<pitch*.24)&&
+      outside.some(e=>Math.abs(e.x-c.x-2*pitch)<pitch*.24)))return []
   return best
 }
 // Same core Monte Carlo resampler; image-only input is a candle-body sign

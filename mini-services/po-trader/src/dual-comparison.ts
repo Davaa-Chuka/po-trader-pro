@@ -1,6 +1,7 @@
 // Isolated observational comparison, never consumed by the signal/order path.
 import { analyze, validSeries } from './signal-engine'
 import { sampleBodySigns } from './monte-carlo'
+import {coordinateResearch,type ResearchDecisionWorker} from './research-decision'
 import { analyzeChart } from '../vendor/po-dual/core/analyze.js'
 import type { Candle } from './types'
 
@@ -12,7 +13,7 @@ export type ResearchComparison = {
   engines:{id:string;state:string;result:string|null}[];
   called:number; ready:number; reason:string; mc:{matches:number;up:number;down:number;tie:number;evidence:string}|null;
   agreement:'agree'|'disagree'|'inconclusive'; actionable:false;
-  probability:null; archivedRulesEvaluated:number; learningEnabled:false;
+  probability:null; archivedRulesEvaluated:number; learningEnabled:false; worker:ResearchDecisionWorker;
 }
 const directions=(a:unknown):ResearchDecision=>a==='BUY'||a==='call'?'CALL':a==='SELL'||a==='put'?'PUT':'WAIT'
 export function compareDualResearch(bars:Candle[], asset:string, source:ResearchSource, asOf:number, minConfidence=65):ResearchComparison|null {
@@ -30,7 +31,8 @@ export function compareDualResearch(bars:Candle[], asset:string, source:Research
   const trader=directions(core.signal?.direction),dual=directions(dualResult.decision)
   const mcResult=sampleBodySigns(bars.map(c=>Math.sign(c.close-c.open)),((entryAt/1000^0x09c0ffee)>>>0)||1,1,true)
   const mc=mcResult?{matches:mcResult.history.up+mcResult.history.down+mcResult.history.tie,...mcResult.draws,evidence:directions(mcResult.evidence)}:null
-  return {asset,source,count:bars.length,asOf,entryAt,expiresAt:entryAt+60000,trader,traderScore:core.score,dual,
+  const worker=coordinateResearch({coreScore:core.score,engines,dualDecision:dual,mcEvidence:mcResult?.evidence==='call'?'CALL':mcResult?.evidence==='put'?'PUT':'UNCERTAIN',coreQualified:!!core.signal,horizon:'next-observed'})
+  return {worker,asset,source,count:bars.length,asOf,entryAt,expiresAt:entryAt+60000,trader,traderScore:core.score,dual,
     engines,called:trace.called,ready:engines.filter(e=>e.state==='EVALUATED').length,
     reason:dualResult.reason??'',
     mc,agreement:trader==='WAIT'||dual==='WAIT'?'inconclusive':trader===dual?'agree':'disagree',

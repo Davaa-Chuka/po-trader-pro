@@ -68,7 +68,17 @@ export function analyzeGeometry(closed: GeometryCandle[]) {
   }
 }
 
-function evaluate(closed:Candle[] | GeometryCandle[], asset:string, payout:number, opts:EngineOptions, partial?:Candle, geometry=false):
+// Separate research entry point; the original 60-bar market admission and
+// legacy image research path are unchanged. Short MACD history is missing,
+// not a fabricated oscillator value.
+export function analyzeGeometryResearch30(closed: GeometryCandle[]) {
+  const result=evaluate(closed,'',0,{minConfidence:65,expirySeconds:60,useNewsFilter:false,useHtf:false},undefined,true,true)
+  return {...result,signal:null as null,actionable:false as const,
+    missing:['verified-price','verified-time','M5','M15','relative-bandwidth-squeeze','news',
+      ...(closed.length<34?['MACD histogram/signal warmup']:[]),...(closed.length<50?['EMA50']:[])]}
+}
+
+function evaluate(closed:Candle[] | GeometryCandle[], asset:string, payout:number, opts:EngineOptions, partial?:Candle, geometry=false, shortResearch=false):
   AnalysisResult & {preview?:{direction:'call'|'put',confidence:number};geometryReady?:boolean;geometryBlocked?:boolean} {
   const candles = partial ? [...closed,partial] : closed
   const n = candles.length
@@ -82,8 +92,8 @@ function evaluate(closed:Candle[] | GeometryCandle[], asset:string, payout:numbe
     bars.findIndex(c => !c) === -1 && bars.every(c=>!!c &&
       [c.open,c.high,c.low,c.close].every(Number.isFinite) &&
       c.high>=Math.max(c.open,c.close) && c.low<=Math.min(c.open,c.close))
-  if (n < (geometry?35:60) || !(geometry?validGeometry(closed):validSeries(closed as Candle[], opts.asOfMs)) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
-    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: [geometry?'Need 35 observed non-flat closed geometry bars for research':'Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap, ...(geometry?{geometryReady:false,geometryBlocked:true}:{}) }
+  if (n < (geometry?(shortResearch?30:35):60) || !(geometry?validGeometry(closed):validSeries(closed as Candle[], opts.asOfMs)) || candles.slice(-60).every(c => c.close === candles[n-1].close)) {
+    return { signal: null, score: 0, regime: 'ranging', components: zeroComponents(), reasons: [geometry?'Need '+(shortResearch?30:35)+' observed non-flat closed geometry bars for research':'Need 60 contiguous, closed, non-flat M1 bars'], indicatorSnapshot: emptySnap, ...(geometry?{geometryReady:false,geometryBlocked:true}:{}) }
   }
 
   const closes = candles.map(c => c.close)
@@ -120,7 +130,7 @@ function evaluate(closed:Candle[] | GeometryCandle[], asset:string, payout:numbe
   const reasons: string[] = []
   let blocked = false // v9: hard blocks (dead market, squeeze) — no signal regardless of score
   if (!Object.entries(snap).every(([key,v])=>typeof v !== "number" || Number.isFinite(v) ||
-      (geometry&&(key==='bbBandwidth'||(key==='ema50'&&n<50)))) || snap.atr <= 0 || snap.bbUpper <= snap.bbLower || snap.atr < snap.atrAvg * 0.35) {
+      (geometry&&(key==='bbBandwidth'||(key==='ema50'&&n<50)||(shortResearch&&n<34&&['macdHist','macdSignal'].includes(key))))) || snap.atr <= 0 || snap.bbUpper <= snap.bbLower || snap.atr < snap.atrAvg * 0.35) {
     reasons.push('Volatility too low (dead market)')
     blocked = true
   }
