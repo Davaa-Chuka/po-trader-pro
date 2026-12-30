@@ -64,21 +64,21 @@ export async function PUT(
     const now = new Date()
     const rules = JSON.stringify(s.rules)
     return await db.$transaction(async tx=>{
-      const previous=await tx.$queryRaw<{rules:string;stats:string|null}[]>`SELECT rules, stats FROM Strategy WHERE id = ${id}`
+      const previous=await tx.$queryRaw<{rules:string;stats:string|null}[]>`SELECT rules, stats FROM "Strategy" WHERE id = ${id}`
       let stats:string
       try{stats=JSON.stringify(statsForSave(s,body?.replay,previous[0])??{})}
       catch(e){return NextResponse.json({ok:false,errors:[e instanceof Error?e.message:'Replay invalid']},{status:400})}
       const count = await tx.$executeRaw`
-        UPDATE Strategy SET
+        UPDATE "Strategy" SET
           name = ${s.name}, description = ${s.description}, author = ${s.author},
-          rules = ${rules}, stats = ${stats}, updatedAt = ${now}
+          rules = ${rules}, stats = ${stats}, "updatedAt" = ${now}
         WHERE id = ${id}`
       if (count === 0) {
         return NextResponse.json({ ok: false, errors: ['Strategy not found'] }, { status: 404 })
       }
       const rows = await tx.$queryRaw<StrategyRow[]>`
-        SELECT id, name, description, author, rules, stats, createdAt
-        FROM Strategy WHERE id = ${id}`
+        SELECT id, name, description, author, rules, stats, "createdAt"
+        FROM "Strategy" WHERE id = ${id}`
       const strategy = rows.length ? rowToStrategy(rows[0]) : null
       if (!strategy) {
         return NextResponse.json({ ok: false, errors: ['Failed to persist strategy'] }, { status: 500 })
@@ -86,7 +86,7 @@ export async function PUT(
       return NextResponse.json({ ok: true, strategy })
     })
   } catch (e) {
-    console.error('[api/strategies] update failed:', e)
+    console.error('[api/strategies] update failed')
     return NextResponse.json({ ok: false, errors: ['Could not update strategy'] }, { status: 500 })
   }
 }
@@ -98,13 +98,13 @@ export async function DELETE(
 ) {
   try {
     const { id } = await params
-    const count = await db.$executeRaw`DELETE FROM Strategy WHERE id = ${id}`
+    const count = await db.$executeRaw`DELETE FROM "Strategy" WHERE id = ${id}`
     if (count === 0) {
       return NextResponse.json({ ok: false, errors: ['Strategy not found'] }, { status: 404 })
     }
     return NextResponse.json({ ok: true })
   } catch (e) {
-    console.error('[api/strategies] delete failed:', e)
+    console.error('[api/strategies] delete failed')
     return NextResponse.json({ ok: false, errors: ['Could not delete strategy'] }, { status: 500 })
   }
 }

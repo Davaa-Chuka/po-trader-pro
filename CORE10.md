@@ -1,0 +1,27 @@
+# CORE10 • Persistent DEMO storage
+
+## Release procedure for the operator
+
+1. Back up the current database privately. Keep a consistent SQLite copy including any pending receipts before replacing an ephemeral container. Data already lost to disk eviction cannot be reconstructed. Stop writers during transfer. Use a single engine instance with a dedicated PostgreSQL database and no overlapping writers during rollout.
+2. Build the Dockerfile without private environment variables. For local builds use the locked dependencies and generate both clients with `bunx prisma generate` and `bunx prisma generate --schema prisma/pg/schema.prisma`, then `NEXT_PUBLIC_ENGINE_PATH=/engine NEXT_TELEMETRY_DISABLED=1 bun run build`.
+3. Set **runtime private** PO_TRADER_POSTGRES_URL to the direct Neon PostgreSQL URL for the intended database with a percent-encoded password and `?sslmode=require`. Use the direct hostname for migrations, avoid the transaction pooler. The role needs schema creation, migration and read/write privileges. No NEXT_PUBLIC variable, source file, Docker build argument, browser, or log should contain the URL. Retain existing owner authentication. The dedicated URL takes precedence over DATABASE_URL. A PostgreSQL DATABASE_URL alone is also supported. Remote connections require TLS with strict certificate checks. Defaults are two connections per client and 12 second connection and pool timeouts.
+4. If transferring an existing SQLite snapshot, run the offline procedure below **before first web startup**. Otherwise use an empty dedicated DB on first installation. Keep the same database identity on every restart. A valid URL pointing at a different empty database initializes a new installation.
+5. Start using `sh scripts/start-production.sh`. The PG path applies checked-in Prisma migrations and reads all six tables before listening. Migration or connection failure stops startup. Check private runtime configuration, CA trust, privileges and DB availability, then retry. Never reset or force-push schema. If interrupted DDL causes a failed migration, inspect migration history and restore the verified backup before retrying. Keep the previous DB backup until authenticated settings, strategies, signal history, ledger and checkpoint match after another cold start. Roll back only with a compatible application and its matching storage.
+6. Render with RENDER=true refuses missing durable storage. PO_TRADER_SQLITE_ONLY=1 is an explicit local test override, never use on ephemeral storage. Local file DATABASE_URL retains existing SQLite upgrades. No remote failure selects a local file.
+
+## Optional transfer from trusted current SQLite
+
+Run only on a private operator workstation with the generated clients and DB authorization. Never accept client uploads or user-supplied outcomes. There is no HTTP importer. Upgrade a **working copy** of older SQLite with the existing local procedure first, then stop the application, checkpoint SQLite and check the receipt queue is drained. Keep the original and sidecars as an archive. Verify backup provenance and review strategy text and free-form JSON for private material. Only use trusted engine records.
+
+Set DATABASE_URL to an absolute file URL such as `file:/private/copy.db` and PO_TRADER_POSTGRES_URL to the private destination. With all writers stopped run:
+
+    bun scripts/init-postgres.ts
+    bun scripts/import-demo.ts --trusted-offline-demo
+
+The helper is source-only. It reads the snapshot in memory for small DEMO databases. It copies main DEMO settings without credential fields or reconnect preference, forces autoTrade off, copies strategies, current core02-m1 simulation DEMO signals, trades and checkpoint. Other histories remain in the SQLite archive. No inferred settlements or IDs. Interrupted OPEN records go through ordinary UNKNOWN recovery. The transaction requires empty destination tables or an exact replay of the same snapshot. Pending writes, link mismatches or different existing records abort the transfer. Compare counts and check signed-in readback before releasing the old backup. Remove the local file variable from the deployment. For later backups use private PostgreSQL snapshots or pg_dump and test restoration into an isolated database.
+
+## Semantics and verification
+
+PostgreSQL ReceiptQueue persists ordered ledger intents before HTTP dispatch and removes them after matching acknowledgement. A lost reply can replay an idempotent write. If the database is completely offline, new intents cannot become durable until connectivity returns. An unacknowledged in-memory write can be lost if the process dies before the DB insert commits. No order automation is restored. Broker, algorithm and UI code remain unchanged.
+
+The two PG tests require separate fresh disposable clusters on 127.0.0.1 port 55724, fixture role, database postgres, TLS disabled only for this local fixture. Set PO_TRADER_POSTGRES_URL to postgresql://fixture@127.0.0.1:55724/postgres?sslmode=disable and DATABASE_URL to an absent temporary file URL, HOST=127.0.0.1, PORT=34941 and a throwaway owner password of at least 16 characters. Use a clean environment without real credentials. Run `node tests/codex-core10-import.mjs` and, after replacing the fixture cluster, `node tests/codex-core10-pg.mjs` with the production build available. Run `node --test tests/codex-core10.test.mjs` for URL and schema checks. These local tests do not exercise Neon, a public network or an actual container deployment.

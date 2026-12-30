@@ -53,14 +53,14 @@ function rowToStrategy(row: StrategyRow): Strategy | null {
 export async function GET() {
   try {
     const rows = await db.$queryRaw<StrategyRow[]>`
-      SELECT id, name, description, author, rules, stats, createdAt
-      FROM Strategy ORDER BY createdAt DESC LIMIT 100`
+      SELECT id, name, description, author, rules, stats, "createdAt"
+      FROM "Strategy" ORDER BY "createdAt" DESC LIMIT 100`
     const strategies = rows
       .map(rowToStrategy)
       .filter((s): s is Strategy => s !== null)
     return NextResponse.json({ ok: true, strategies, unavailableCount: rows.length-strategies.length })
   } catch (e) {
-    console.error('[api/strategies] list failed:', e)
+    console.error('[api/strategies] list failed')
     return NextResponse.json({ ok: false, errors: ['Database unavailable'] }, { status: 500 })
   }
 }
@@ -78,21 +78,21 @@ export async function POST(req: NextRequest) {
     const now = new Date()
     const rules = JSON.stringify(s.rules)
     return await db.$transaction(async tx=>{
-      const previous=await tx.$queryRaw<{rules:string;stats:string|null}[]>`SELECT rules, stats FROM Strategy WHERE id = ${id}`
+      const previous=await tx.$queryRaw<{rules:string;stats:string|null}[]>`SELECT rules, stats FROM "Strategy" WHERE id = ${id}`
       let stats:string
       try{stats=JSON.stringify(statsForSave(s,body?.replay,previous[0])??{})}
       catch(e){return NextResponse.json({ok:false,errors:[e instanceof Error?e.message:'Replay invalid']},{status:400})}
 
       await tx.$executeRaw`
-        INSERT INTO Strategy (id, name, description, author, rules, stats, createdAt, updatedAt)
+        INSERT INTO "Strategy" (id, name, description, author, rules, stats, "createdAt", "updatedAt")
         VALUES (${id}, ${s.name}, ${s.description}, ${s.author}, ${rules}, ${stats}, ${now}, ${now})
         ON CONFLICT (id) DO UPDATE SET
           name = ${s.name}, description = ${s.description}, author = ${s.author},
-          rules = ${rules}, stats = ${stats}, updatedAt = ${now}`
+          rules = ${rules}, stats = ${stats}, "updatedAt" = ${now}`
 
       const rows = await tx.$queryRaw<StrategyRow[]>`
-        SELECT id, name, description, author, rules, stats, createdAt
-        FROM Strategy WHERE id = ${id}`
+        SELECT id, name, description, author, rules, stats, "createdAt"
+        FROM "Strategy" WHERE id = ${id}`
       const strategy = rows.length ? rowToStrategy(rows[0]) : null
       if (!strategy) {
         return NextResponse.json({ ok: false, errors: ['Failed to persist strategy'] }, { status: 500 })
@@ -100,7 +100,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, strategy })
     })
   } catch (e) {
-    console.error('[api/strategies] save failed:', e)
+    console.error('[api/strategies] save failed')
     return NextResponse.json({ ok: false, errors: ['Could not save strategy'] }, { status: 500 })
   }
 }

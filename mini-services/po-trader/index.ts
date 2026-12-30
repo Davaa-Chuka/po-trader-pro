@@ -60,7 +60,8 @@ const DERIV_MOVERS_BATCH = 5 // symbols per movers-refresh round (round-robin)
 
 // ═══════════════════════════ Trading Engine ═══════════════════════════════
 
-type PendingWrite = {path:string; body:string; id?:string; resolve:(ok:boolean)=>void}
+const postgres = process.env.PO_TRADER_POSTGRES_URL!==undefined || /^postgres(ql)?:/.test(process.env.DATABASE_URL??'')
+type PendingWrite = {journalKey?:string; durable?:boolean; path:string; body:string; id?:string; resolve:(ok:boolean)=>void}
 const ledgerPaths = new Set(['/signals','/trades','/trades/settle'])
 
 // The single engine owns this file alongside the SQLite DB. Config and tokens never enter it.
@@ -72,14 +73,26 @@ function journalPath() {
   return resolve('prisma',db)+'.receipts.json'
 }
 
-function loadJournal():PendingWrite[] {
+async function loadJournal():Promise<PendingWrite[]> {
+  if(postgres){
+    const {db}=await import('../../src/lib/db')
+    const rows=await db.$queryRaw<{key:string;version:string;path:string;body:string}[]>
+      `SELECT "key","version","path","body" FROM "ReceiptQueue" ORDER BY "seq"`
+    if(rows.some(r=>r.version!==CODE_VERSION))throw Error('Unexpected receipt version')
+    return decodeJournal({version:CODE_VERSION,writes:rows}).map((item,i)=>({
+      ...item,journalKey:rows[i].key,durable:true
+    }))
+  }
   let raw:string
   try { raw=readFileSync(journalPath(),'utf8') }
   catch (err) {
     if ((err as NodeJS.ErrnoException).code==='ENOENT') return []
     throw err
   }
-  const parsed=JSON.parse(raw)
+  return decodeJournal(JSON.parse(raw))
+}
+
+function decodeJournal(parsed:{version:string;writes:{path:string;body:string}[]}):PendingWrite[] {
   if (parsed.version!==CODE_VERSION || !Array.isArray(parsed.writes)) throw Error('Invalid receipt journal')
   return parsed.writes.map((item:{path:string;body:string})=>{
     if (!ledgerPaths.has(item.path) || typeof item.body!=='string') throw Error('Invalid destination')
@@ -1617,6 +1630,7 @@ class TradingEngine {
   // ─── Persistence ─────────────────────────────────────────────────────────
   async loadState() {
     // config
+    let loaded=false
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         const res = await nextFetch(`${NEXT_API}/config`)
@@ -1632,6 +1646,7 @@ class TradingEngine {
             const validated=validateSettings(safe,'storage')
             if(validated){
               if(typeof validated.selectedAssets==='string')validated.selectedAssets=JSON.parse(validated.selectedAssets)
+              loaded=true
               this.config={...DEFAULT_CONFIG,...validated,demoMode:true,autoTrade:false,adaptiveThresholds:false}
             } else this.log('Stored settings invalid; safe defaults retained')
 
@@ -1641,6 +1656,13 @@ class TradingEngine {
       } catch {
         await sleep(3000)
       }
+    }
+    if(postgres && !loaded){
+      this.queueError='Stored settings unavailable'
+      this.log('PostgreSQL settings unavailable. Startup paused.')
+      this.broadcast('ledger:status',this.ledgerState())
+      setTimeout(()=>void this.loadState(),5000).unref()
+      return
     }
     this.settingsReady=true
     this.broadcast('config',this.config)
@@ -1654,6 +1676,7 @@ class TradingEngine {
   }
 
   async saveConfig(candidate=this.config):Promise<boolean> {
+    if(postgres && !this.settingsReady)return false
     const payload:Record<string,unknown> = { ...candidate, selectedAssets:JSON.stringify(candidate.selectedAssets) }
     // Manual explicit broker connect still works, but secrets are session-only.
     // Existing legacy DB credentials are not returned or overwritten by this save.
@@ -1712,7 +1735,7 @@ class TradingEngine {
     try {
       // Complete already-recorded decisions BEFORE converting interrupted OPENs to UNKNOWN.
       if (!this.journalLoaded) {
-        const pending=loadJournal()
+        const pending=await loadJournal()
         this.postQueue.unshift(...pending)
         this.journalLoaded=true
       }
@@ -1805,6 +1828,24 @@ class TradingEngine {
     } finally { this.resetting=false }
   }
 
+  // A single engine appends in order even when a previous API acknowledgement
+  // is delayed. Each intent keeps its unique key across uncertain DB replies.
+  private staging:Promise<void>=Promise.resolve()
+  private stageJournal(){
+    const pending=this.postQueue.filter(item=>item.journalKey && !item.durable)
+    const write=this.staging.then(async()=>{
+      const {db}=await import('../../src/lib/db')
+      for(const item of pending){
+        if(item.durable)continue
+        await db.$executeRaw`INSERT INTO "ReceiptQueue" ("key","version","path","body")
+          VALUES (${item.journalKey},${CODE_VERSION},${item.path},${item.body}) ON CONFLICT ("key") DO NOTHING`
+        item.durable=true
+      }
+    })
+    this.staging=write.catch(()=>{this.queueError='Journal unavailable'})
+    return write
+  }
+
   postToNext(path:string, body:unknown):Promise<boolean> {
     return new Promise(resolve=>{
       if (ledgerPaths.has(path) && !this.journalLoaded) {
@@ -1813,8 +1854,10 @@ class TradingEngine {
         resolve(false)
         return
       }
-      this.postQueue.push({path,body:JSON.stringify(body),id:(body as {id?:string}).id,resolve})
-      if (ledgerPaths.has(path)) {
+      const journalKey=postgres && ledgerPaths.has(path)?randomUUID():undefined
+      this.postQueue.push({journalKey,path,body:JSON.stringify(body),id:(body as {id?:string}).id,resolve})
+      if (journalKey && this.posting) void this.stageJournal()
+      if (!postgres && ledgerPaths.has(path)) {
         try { saveJournal(this.postQueue) }
         catch {
           this.queueError='Journal unavailable'
@@ -1839,7 +1882,9 @@ class TradingEngine {
         const item=this.postQueue[0]
         let status=0
         try {
-          if(ledgerPaths.has(item.path)) saveJournal(this.postQueue)
+          if(item.journalKey){
+            if(!item.durable)await this.stageJournal()
+          } else if(ledgerPaths.has(item.path)) saveJournal(this.postQueue)
           const res=await nextFetch(NEXT_API+item.path,{method:item.path==='/config'?'PUT':'POST',
             headers:{'Content-Type':'application/json'},body:item.body})
           status=res.status
@@ -1848,7 +1893,10 @@ class TradingEngine {
           if(item.path==='/trades' && item.id && (ack.trade?.id!==item.id || ack.trade.lifecycle!=='OPEN')) throw Error()
           if(item.path==='/trades/settle' && (ack.trade?.id!==item.id || ack.trade.lifecycle!==JSON.parse(item.body).lifecycle)) throw Error()
           if(item.path==='/signals' && ack.signal?.id!==item.id) throw Error()
-          if(ledgerPaths.has(item.path)) saveJournal(this.postQueue.slice(1))
+          if(item.journalKey){
+            const {db}=await import('../../src/lib/db')
+            await db.$executeRaw`DELETE FROM "ReceiptQueue" WHERE "key"=${item.journalKey}`
+          }else if(ledgerPaths.has(item.path)) saveJournal(this.postQueue.slice(1))
           this.postQueue.shift()
           this.queueError=null
           item.resolve(true)

@@ -1,20 +1,17 @@
 import { PrismaClient } from '@prisma/client'
+import { postgresUrl } from './storage'
 
-// Versioned singleton: schema upgrades (new columns) require a fresh client
-// instance — the old one would reject the new fields. Bump the key on any
-// `prisma db push` that adds columns.
-const globalForPrisma = globalThis as unknown as {
-  prisma?: PrismaClient
-  prismaV2?: PrismaClient
-  prismaV3?: PrismaClient
-  prismaV4?: PrismaClient
-  prismaV5?: PrismaClient
+// Next and the Bun engine use the same application schema. Resolve the
+// separately generated PG client only at runtime, never in a browser bundle.
+const pg=postgresUrl()
+const globalDB=globalThis as typeof globalThis & {poClients?:Map<string,PrismaClient>}
+const clients=globalDB.poClients??=new Map()
+const key=pg?'postgres':'sqlite'
+function createClient(){
+  if(!pg)return new PrismaClient()
+  const load=process.getBuiltinModule('module').createRequire(process.cwd()+'/package.json')
+  const Client:typeof PrismaClient=load('po-pg-client').PrismaClient
+  return new Client({datasourceUrl:pg,transactionOptions:{isolationLevel:'Serializable'}})
 }
-
-export const db =
-  globalForPrisma.prismaV5 ??
-  new PrismaClient({
-    log: ['error'],
-  })
-
-if (process.env.NODE_ENV !== 'production') globalForPrisma.prismaV5 = db
+export const db=clients.get(key)??createClient()
+clients.set(key,db)

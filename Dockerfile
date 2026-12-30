@@ -17,7 +17,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # Inlined into the client bundle at build time: the browser connects to the
 # engine same-origin at /engine (single-server deployment).
 ENV NEXT_PUBLIC_ENGINE_PATH=/engine
-RUN bunx prisma generate
+RUN bunx prisma generate && bunx prisma generate --schema prisma/pg/schema.prisma
 RUN bun run build
 
 FROM oven/bun:1 AS runner
@@ -37,6 +37,8 @@ COPY --from=builder /app/prisma ./prisma
 # Trading engine service + consolidated production server
 COPY --from=builder /app/mini-services ./mini-services
 COPY --from=builder /app/server.ts ./server.ts
+COPY --from=builder /app/src/lib/db.ts /app/src/lib/storage.ts ./src/lib/
+COPY --from=builder /app/scripts/init-postgres.ts ./scripts/init-postgres.ts
 COPY --from=builder /app/scripts/start-production.sh ./scripts/start-production.sh
 COPY --from=builder /app/scripts/migrate-legacy.mjs ./scripts/migrate-legacy.mjs
 COPY --from=builder /app/src/lib/owner-auth.ts ./src/lib/owner-auth.ts
